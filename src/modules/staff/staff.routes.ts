@@ -89,7 +89,25 @@ staffRouter.get("/requests", async (req, res, next) => {
     const session = await requireCapability(req, "bookings.view")
     const sites = session.role === "admin" ? null : session.siteIds
     const rows = await query("select * from public.bookings where status = 'requested' and ($1::text[] is null or site_id = any($1)) order by start_at", [sites])
-    ok(res, await Promise.all(rows.rows.map(toSummary)))
+    ok(
+      res,
+      await Promise.all(
+        rows.rows.map(async (row) => {
+          const summary = await toSummary(row)
+          const dog = row.dog_id
+            ? await query<{ weight_kg: string | number }>("select weight_kg from public.dogs where id = $1", [row.dog_id])
+            : { rows: [] }
+          const answers = Object.entries((row.form_answers ?? {}) as Record<string, string>)
+            .filter(([, value]) => String(value).trim() !== "")
+            .map(([label, value]) => ({ label, value: String(value) }))
+          return {
+            ...summary,
+            weightLabel: dog.rows[0] ? `${Number(dog.rows[0].weight_kg)} kg` : null,
+            answers,
+          }
+        })
+      )
+    )
   } catch (error) {
     next(error)
   }

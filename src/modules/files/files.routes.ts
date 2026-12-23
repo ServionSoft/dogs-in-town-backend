@@ -131,9 +131,15 @@ filesRouter.post("/grooming/:bookingId/photo", upload.single("file"), async (req
 
 filesRouter.get("/dog-media/:dogId", async (req, res, next) => {
   try {
-    const dog = await query("select * from public.dogs where id = $1", [req.params.dogId])
+    const dog = await query(
+      `select d.*, c.home_site_id
+       from public.dogs d
+       join public.clients c on c.id = d.client_id
+       where d.id = $1`,
+      [req.params.dogId]
+    )
     if (!dog.rowCount || !dog.rows[0].photo_path) notFound("Photo")
-    await assertClientAccess(requireSession(req), dog.rows[0].client_id)
+    await assertFileAccess(requireSession(req), dog.rows[0].client_id, dog.rows[0].home_site_id)
     const url = await signedUrl("dog-media", dog.rows[0].photo_path)
     res.redirect(url)
   } catch (error) {

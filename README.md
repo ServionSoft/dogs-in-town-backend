@@ -22,28 +22,19 @@ npm run dev
 
 Copy values from `.env.example` into `.env`. Do not commit `.env`.
 
+The API listens on `PORT` (default 4000) and allows `CORS_ORIGIN` (default `http://localhost:3000`).
+
 Optional local seed accounts:
 
 ```bash
 npm run seed:dev
 ```
 
-Requires `SEED_DEV_ACCOUNTS=true` and `SEED_DEV_PASSWORD`. Never enable this in production.
+Requires `SEED_DEV_ACCOUNTS=true` and `SEED_DEV_PASSWORD`. Never enable this in production. Catalogue seed does not insert customers or bookings.
 
 ## Env vars
 
-See `.env.example`:
-
-- `NODE_ENV`
-- `PORT`
-- `CORS_ORIGIN`
-- `database_url` / `APP_DATABASE_URL`
-- `SUPABASE_URL`
-- `SUPABASE_PUBLISHABLE_KEY`
-- `SUPABASE_SERVICE_ROLE_KEY`
-- `SUPABASE_JWT_AUD`
-- `SEED_DEV_ACCOUNTS`
-- `SEED_DEV_PASSWORD`
+See `.env.example` and `docs/env.md`.
 
 ## Scripts
 
@@ -54,3 +45,18 @@ See `.env.example`:
 - `npm run migrate` — apply SQL migrations
 - `npm run seed` — seed catalogue
 - `npm run test` — API tests
+
+## Docs
+
+- `docs/architecture.md`
+- `docs/schema.md`
+- `docs/api.md`
+- `docs/auth.md`
+- `docs/integrations.md`
+- `docs/env.md`
+- `docs/testing.md`
+- `docs/e2e.md`
+- `docs/limitations.md`
+- `docs/phase-1-report.md`
+
+Phase 1 keeps Acuity availability and Stripe charges pending. It does not store card data.

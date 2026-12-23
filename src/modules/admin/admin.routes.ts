@@ -19,12 +19,13 @@ adminRouter.get("/staff", async (req, res, next) => {
     await requireCapability(req, "users.manage")
     const users = await query("select * from public.staff_users where deleted_at is null order by name")
     const sites = await query<{ staff_id: string; site_id: string }>("select staff_id, site_id from public.staff_site_assignments")
+    const allSites = await query<{ id: string }>("select id from public.sites where deleted_at is null order by name")
     ok(res, users.rows.map((user) => ({
       id: user.id,
       name: user.name,
       email: user.email,
       role: user.role,
-      siteIds: sites.rows.filter((row) => row.staff_id === user.id).map((row) => row.site_id),
+      siteIds: user.role === "admin" ? allSites.rows.map((site) => site.id) : sites.rows.filter((row) => row.staff_id === user.id).map((row) => row.site_id),
       isSharedShopLogin: user.is_shared_shop_login,
       active: user.active,
     })))
@@ -283,7 +284,7 @@ adminRouter.patch("/staff/:id", async (req, res, next) => {
     for (const siteId of data.siteIds) {
       await query("insert into public.staff_site_assignments (staff_id, site_id) values ($1,$2)", [req.params.id, siteId])
     }
-    await recordAudit(session, { action: "staff.update", entityType: "staff", entityId: req.params.id, summary: `Updated staff role to ${data.role}.` })
+    await recordAudit(session, { action: "user.role_change", entityType: "staff", entityId: req.params.id, summary: `Updated staff role to ${data.role}.` })
     ok(res, { id: req.params.id })
   } catch (error) {
     next(error)

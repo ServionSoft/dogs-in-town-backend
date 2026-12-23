@@ -47,14 +47,25 @@ async function consumeCode(email: string, purpose: string, code: string) {
   await query("update public.auth_challenges set consumed_at = now() where id = $1", [challenge.id])
 }
 
+async function siteIdsForStaff(role: string, staffId: string) {
+  if (role === "admin") {
+    const sites = await query<{ id: string }>("select id from public.sites where deleted_at is null order by name")
+    return sites.rows.map((row) => row.id)
+  }
+  const sites = await query<{ site_id: string }>(
+    "select site_id from public.staff_site_assignments where staff_id = $1 order by site_id",
+    [staffId]
+  )
+  return sites.rows.map((row) => row.site_id)
+}
+
 async function buildAuthPayload(email: string, password: string, activeSiteId?: string | null) {
   const tokens = await signInWithPassword(email, password)
   const staff = await query("select id, name, role, active from public.staff_users where lower(email) = $1 and deleted_at is null", [email])
   if (staff.rowCount) {
     const user = staff.rows[0]
     if (!user.active) throw new AppError(403, "ACCOUNT_DISABLED", "This account has been disabled.")
-    const sites = await query<{ site_id: string }>("select site_id from public.staff_site_assignments where staff_id = $1", [user.id])
-    const siteIds = sites.rows.map((row) => row.site_id)
+    const siteIds = await siteIdsForStaff(user.role, user.id)
     return {
       session: {
         userId: user.id,
@@ -202,14 +213,14 @@ authRouter.post("/email-code/verify", async (req, res, next) => {
       [authUserId]
     )
     if (staffUser.rowCount) {
-      const sites = await query<{ site_id: string }>("select site_id from public.staff_site_assignments where staff_id = $1", [staffUser.rows[0].id])
+      const siteIds = await siteIdsForStaff(staffUser.rows[0].role, staffUser.rows[0].id)
       ok(res, {
         session: {
           userId: staffUser.rows[0].id,
           role: staffUser.rows[0].role,
           displayName: staffUser.rows[0].name,
-          siteIds: sites.rows.map((row) => row.site_id),
-          activeSiteId: sites.rows[0]?.site_id ?? null,
+          siteIds,
+          activeSiteId: siteIds[0] ?? null,
           impersonatingClientId: null,
         },
         accessToken,

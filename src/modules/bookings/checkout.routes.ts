@@ -18,8 +18,8 @@ checkoutRouter.post("/add-ons", async (req, res, next) => {
     ok(
       res,
       addOns.map((addOn) => ({
-        addOn,
-        selected: Array.isArray(req.body?.addOnIds) ? req.body.addOnIds.includes(addOn.id) : false,
+        ...addOn,
+        unavailableReason: null,
       }))
     )
   } catch (error) {

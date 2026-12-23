@@ -17,7 +17,7 @@ const draftSchema = z.object({
   categoryId: z.string().min(1),
   variantId: z.string().nullable(),
   dogIds: z.array(z.string()).default([]),
-  attendees: z.number().int().min(1).default(1),
+  attendees: z.number().int().min(0).default(1),
   siteId: z.string().nullable(),
   slots: z.array(z.object({ date: z.string(), time: z.string(), startAt: z.string() })).default([]),
   nights: z.number().int().min(0).default(0),

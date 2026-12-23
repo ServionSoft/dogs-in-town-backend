@@ -137,7 +137,7 @@ describe("booking and phase 2 pending states", () => {
           categoryId: category.id,
           variantId: category.variants[0].id,
           dogIds: [],
-          attendees: 1,
+          attendees: 0,
           siteId: "paddington",
           slots: [],
           nights: 0,
@@ -195,6 +195,8 @@ describe("staff isolation and reports", () => {
     )
     const login = await request(app).post("/api/v1/auth/login").send({ email, password })
     const token = login.body.data.accessToken as string
+    expect(login.body.data.session.siteIds).toHaveLength(5)
+    expect(login.body.data.session.activeSiteId).toBeTruthy()
     const filters = await request(app).get("/api/v1/reports/filters").set("Authorization", `Bearer ${token}`)
     expect(filters.status).toBe(200)
     expect(filters.body.data.sites).toHaveLength(5)
