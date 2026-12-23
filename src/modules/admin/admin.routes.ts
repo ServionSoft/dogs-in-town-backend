@@ -1,14 +1,24 @@
 import { Router } from "express"
 import { z } from "zod"
 
-import { query } from "../../database/pool.js"
+import { query, withTransaction } from "../../database/pool.js"
 import { requireAuth } from "../../middleware/auth.js"
-import { forbidden, notFound, pending } from "../../shared/errors.js"
+import { env } from "../../config/env.js"
+import { AppError, forbidden, notFound, pending, validation } from "../../shared/errors.js"
 import { ok } from "../../shared/http.js"
 import { parseInput } from "../../shared/validate.js"
 import { recordAudit } from "../audit/audit.js"
 import { ROLE_CAPABILITIES } from "../auth/permissions.js"
-import { requireCapability, requireSession } from "../auth/session.js"
+import { createInviteToken, hashInviteToken } from "../auth/auth.routes.js"
+import { assertSiteAccess, requireCapability, requireSession } from "../auth/session.js"
+import { refreshIntegrationHealth, providerHealth } from "../integrations/health.js"
+import { toPortalHealth } from "../integrations/health-map.js"
+import { runScheduledJobs } from "../jobs/run-jobs.js"
+import { staffInviteTemplate } from "../mail/templates.js"
+import { notifyRefund } from "../notifications/events.js"
+import { notifyExternalEmail } from "../notifications/notify.js"
+import { revokeAppSessions } from "../auth/supabase-auth.js"
+import { stripeConfigured, getStripe } from "../integrations/stripe.js"
 import { getRules, listIntakeQuestions } from "../catalogue/catalogue.service.js"
 
 export const adminRouter = Router()
@@ -53,15 +63,20 @@ adminRouter.get("/integrations", async (req, res, next) => {
   try {
     await requireCapability(req, "integrations.view")
     const rows = await query("select * from public.integration_status order by name")
-    ok(res, rows.rows.map((row) => ({
-      provider: row.provider,
-      name: row.name,
-      purpose: row.purpose,
-      health: row.health,
-      lastSyncAt: row.last_sync_at,
-      failedLast24h: row.failed_last_24h,
-      isRequiredAtLaunch: row.is_required_at_launch,
-    })))
+    const items = []
+    for (const row of rows.rows) {
+      const live = await refreshIntegrationHealth(row.provider)
+      items.push({
+        provider: row.provider,
+        name: row.name,
+        purpose: row.purpose,
+        health: toPortalHealth(live.health),
+        lastSyncAt: row.last_sync_at,
+        failedLast24h: row.failed_last_24h,
+        isRequiredAtLaunch: row.is_required_at_launch,
+      })
+    }
+    ok(res, items)
   } catch (error) {
     next(error)
   }
@@ -72,15 +87,16 @@ adminRouter.get("/integrations/:provider", async (req, res, next) => {
     await requireCapability(req, "integrations.view")
     const row = await query("select * from public.integration_status where provider = $1", [req.params.provider])
     if (!row.rowCount) notFound("Integration")
+    const live = await providerHealth(String(req.params.provider))
     ok(res, {
       provider: row.rows[0].provider,
       name: row.rows[0].name,
       purpose: row.rows[0].purpose,
-      health: "not_connected",
-      lastSyncAt: null,
-      failedLast24h: 0,
+      health: toPortalHealth(live.health),
+      lastSyncAt: row.rows[0].last_sync_at,
+      failedLast24h: row.rows[0].failed_last_24h,
       isRequiredAtLaunch: row.rows[0].is_required_at_launch,
-      connection: [],
+      connection: [{ label: "Status", value: live.detail }],
     })
   } catch (error) {
     next(error)
@@ -122,9 +138,60 @@ adminRouter.get("/sync-events", async (req, res, next) => {
   }
 })
 
-adminRouter.post("/sync-events/:id/retry", async (_req, res, next) => {
+adminRouter.post("/jobs/run", async (req, res, next) => {
   try {
-    pending("Sync retry stays pending until the provider is connected.")
+    await requireCapability(req, "integrations.view")
+    await runScheduledJobs()
+    ok(res, { ran: true })
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.post("/sync-events/:id/resolve", async (req, res, next) => {
+  try {
+    const session = await requireCapability(req, "integrations.view")
+    const event = await query("select * from public.sync_exceptions where id = $1", [req.params.id])
+    if (!event.rowCount) notFound("Sync event")
+    await query(
+      "update public.sync_exceptions set status = 'resolved', processed_at = now(), error_summary = coalesce(error_summary, 'Resolved by staff') where id = $1",
+      [req.params.id]
+    )
+    await recordAudit(session, {
+      action: "sync.resolve",
+      entityType: "sync_event",
+      entityId: String(req.params.id),
+      summary: `Resolved ${event.rows[0].provider} sync exception.`,
+    })
+    ok(res, { id: req.params.id, status: "resolved" })
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminRouter.post("/sync-events/:id/retry", async (req, res, next) => {
+  try {
+    await requireCapability(req, "integrations.view")
+    const event = await query("select * from public.sync_exceptions where id = $1", [req.params.id])
+    if (!event.rowCount) notFound("Sync event")
+    const live = await providerHealth(event.rows[0].provider)
+    if (live.health !== "connected") pending("Sync retry stays pending until the provider is connected.")
+    if (event.rows[0].provider === "xero" && event.rows[0].event_type === "invoice") {
+      const payload = (event.rows[0].payload ?? {}) as { paymentId?: string; amountCents?: number; clientId?: string | null }
+      if (payload.paymentId && typeof payload.amountCents === "number") {
+        const { notifyPaymentSettled } = await import("../integrations/outbound.js")
+        await notifyPaymentSettled({
+          paymentId: payload.paymentId,
+          amountCents: payload.amountCents,
+          clientId: payload.clientId ?? null,
+        })
+      }
+    }
+    await query(
+      "update public.sync_exceptions set status = 'retrying', retry_count = retry_count + 1, processed_at = now() where id = $1",
+      [req.params.id]
+    )
+    ok(res, { id: req.params.id, status: "retrying" })
   } catch (error) {
     next(error)
   }
@@ -279,7 +346,14 @@ adminRouter.patch("/staff/:id", async (req, res, next) => {
     )
     const user = await query("select id from public.staff_users where id = $1 and deleted_at is null", [req.params.id])
     if (!user.rowCount) notFound("Staff user")
+    const previous = await query<{ auth_user_id: string | null; active: boolean }>(
+      "select auth_user_id, active from public.staff_users where id = $1",
+      [req.params.id]
+    )
     await query("update public.staff_users set role=$2, active=$3, updated_at=now() where id=$1", [req.params.id, data.role, data.active])
+    if (previous.rowCount && previous.rows[0].active && !data.active && previous.rows[0].auth_user_id) {
+      await revokeAppSessions(previous.rows[0].auth_user_id)
+    }
     await query("delete from public.staff_site_assignments where staff_id = $1", [req.params.id])
     for (const siteId of data.siteIds) {
       await query("insert into public.staff_site_assignments (staff_id, site_id) values ($1,$2)", [req.params.id, siteId])
@@ -304,6 +378,8 @@ adminRouter.post("/staff", async (req, res, next) => {
       }),
       req.body
     )
+    const sites = await query("select id from public.sites where id = any($1) and deleted_at is null", [data.siteIds])
+    if (sites.rowCount !== data.siteIds.length) validation("Choose valid locations for this staff member.")
     const created = await query<{ id: string }>(
       "insert into public.staff_users (name, email, role, active) values ($1,$2,$3,$4) returning id",
       [data.name, data.email.toLowerCase(), data.role, data.active]
@@ -311,8 +387,19 @@ adminRouter.post("/staff", async (req, res, next) => {
     for (const siteId of data.siteIds) {
       await query("insert into public.staff_site_assignments (staff_id, site_id) values ($1,$2)", [created.rows[0].id, siteId])
     }
+    const token = createInviteToken()
+    await query(
+      "insert into public.staff_invites (staff_id, token_hash, expires_at) values ($1,$2, now() + interval '7 days')",
+      [created.rows[0].id, hashInviteToken(token)]
+    )
+    const inviteMail = await notifyExternalEmail({
+      email: data.email.toLowerCase(),
+      idempotencyKey: `staff.invite:${created.rows[0].id}`,
+      template: staffInviteTemplate(data.name, `${env.publicAppUrl}/staff/activate?token=${token}`),
+    })
+    const emailQueued = inviteMail.emailStatus === "accepted"
     await recordAudit(session, { action: "staff.invite", entityType: "staff", entityId: created.rows[0].id, summary: `Invited ${data.email}.` })
-    ok(res, { id: created.rows[0].id, emailQueued: false }, 201)
+    ok(res, { id: created.rows[0].id, emailQueued }, 201)
   } catch (error) {
     next(error)
   }
@@ -344,14 +431,39 @@ adminRouter.post("/approvals/:id/decide", async (req, res, next) => {
     if (session.role !== "admin" && !session.siteIds.includes(approval.rows[0].site_id)) {
       forbidden("You cannot decide approvals for another site.")
     }
-    await query(
-      "update public.approvals set status=$2, decided_by=$3, decided_at=now() where id=$1",
-      [req.params.id, data.approve ? "approved" : "declined", session.userId]
-    )
-    if (approval.rows[0].type === "membership_pause") {
+    if (approval.rows[0].status !== "pending") {
+      throw new AppError(409, "ALREADY_DECIDED", "This approval has already been decided.")
+    }
+    if (approval.rows[0].type === "package_extension" && data.approve && !data.expiresOn) {
+      validation("Choose the new package expiry date.")
+    }
+    await withTransaction(async (client) => {
+      await client.query(
+        "update public.approvals set status=$2, decided_by=$3, decided_at=now() where id=$1",
+        [req.params.id, data.approve ? "approved" : "declined", session.userId]
+      )
+      if (approval.rows[0].type === "membership_pause") {
+        await client.query(
+          "update public.memberships set status=$2, updated_at=now() where id=$1",
+          [approval.rows[0].reference_id, data.approve ? "paused" : "active"]
+        )
+        await client.query("insert into public.membership_history (membership_id, action, detail) values ($1,$2,$3)", [
+          approval.rows[0].reference_id,
+          data.approve ? "pause_approved" : "pause_declined",
+          approval.rows[0].reason,
+        ])
+      }
+      if (approval.rows[0].type === "package_extension" && data.approve) {
+        await client.query("update public.package_passes set expires_at = $2::date, status = 'active', updated_at = now() where id = $1", [
+          approval.rows[0].reference_id,
+          data.expiresOn,
+        ])
+      }
+    })
+    if (approval.rows[0].type === "charge_over_limit" && data.approve) {
       await query(
-        "update public.memberships set status=$2, updated_at=now() where id=$1",
-        [approval.rows[0].reference_id, data.approve ? "paused" : "active"]
+        "insert into public.audit_logs (actor_id, actor_role, site_id, action, entity_type, entity_id, summary) values ($1,$2,$3,'charge.approve','booking',$4,$5)",
+        [session.userId, session.role, approval.rows[0].site_id, approval.rows[0].reference_id, "Approved a charge over the staff limit."]
       )
     }
     await recordAudit(session, {
@@ -370,9 +482,10 @@ adminRouter.post("/approvals/:id/decide", async (req, res, next) => {
 adminRouter.get("/coupons", async (req, res, next) => {
   try {
     await requireCapability(req, "coupons.manage")
-    const coupons = await query("select * from public.package_coupons order by code")
+    const coupons = await query("select *, to_char(expires_on, 'YYYY-MM-DD') as expires_on_ymd from public.package_coupons order by code")
     const links = await query<{ coupon_id: string; product_id: string }>("select coupon_id, product_id from public.package_coupon_products")
     const uses = await query<{ coupon_id: string; n: number }>("select coupon_id, count(*)::int as n from public.package_coupon_redemptions group by coupon_id")
+    const redeemed = await query<{ coupon_id: string; client_id: string }>("select distinct coupon_id, client_id from public.package_coupon_redemptions")
     ok(res, coupons.rows.map((coupon) => ({
       id: coupon.id,
       code: coupon.code,
@@ -381,11 +494,11 @@ adminRouter.get("/coupons", async (req, res, next) => {
       amountOffCents: coupon.amount_off_cents,
       useType: coupon.use_type,
       maxUses: coupon.max_uses,
-      expiresOn: coupon.expires_on ? String(coupon.expires_on).slice(0, 10) : null,
+      expiresOn: coupon.expires_on_ymd ?? null,
       packageIds: links.rows.filter((link) => link.coupon_id === coupon.id).map((link) => link.product_id),
       active: coupon.active,
       timesUsed: uses.rows.find((row) => row.coupon_id === coupon.id)?.n ?? 0,
-      redeemedByClientIds: [],
+      redeemedByClientIds: redeemed.rows.filter((row) => row.coupon_id === coupon.id).map((row) => row.client_id),
       createdAt: new Date(coupon.created_at).toISOString(),
     })))
   } catch (error) {
@@ -422,6 +535,7 @@ adminRouter.post("/coupons", async (req, res, next) => {
     for (const productId of data.packageIds) {
       await query("insert into public.package_coupon_products (coupon_id, product_id) values ($1,$2)", [id, productId])
     }
+    await recordAudit(requireSession(req), { action: "coupon.create", entityType: "coupon", entityId: id, summary: `Created coupon ${String(data.code).toUpperCase()}.` })
     ok(res, { id }, 201)
   } catch (error) {
     next(error)
@@ -431,12 +545,70 @@ adminRouter.post("/coupons", async (req, res, next) => {
 adminRouter.patch("/coupons/:id", async (req, res, next) => {
   try {
     await requireCapability(req, "coupons.manage")
-    const data = parseInput(z.object({ active: z.boolean().optional() }).passthrough(), req.body)
-    if (typeof data.active === "boolean" && Object.keys(req.body).length === 1) {
-      await query("update public.package_coupons set active=$2, updated_at=now() where id=$1", [req.params.id, data.active])
-      ok(res, { id: req.params.id, active: data.active })
-      return
+    const session = requireSession(req)
+    const existing = await query("select id from public.package_coupons where id = $1", [req.params.id])
+    if (!existing.rowCount) notFound("Coupon")
+    const data = parseInput(
+      z.object({
+        code: z.string().optional(),
+        discountType: z.enum(["percent", "fixed_amount"]).optional(),
+        percentOff: z.number().nullable().optional(),
+        amountOffCents: z.number().nullable().optional(),
+        discountValue: z.string().optional(),
+        useType: z.enum(["one_per_user", "number_of_uses", "unlimited"]).optional(),
+        maxUses: z.number().nullable().optional(),
+        expiresOn: z.string().nullable().optional(),
+        packageIds: z.array(z.string()).optional(),
+        active: z.boolean().optional(),
+      }),
+      req.body
+    )
+    const onlyActive = Object.keys(req.body ?? {}).length === 1 && typeof data.active === "boolean"
+    if (onlyActive) {
+      await query("update public.package_coupons set active = $2, updated_at = now() where id = $1", [req.params.id, data.active])
+    } else {
+      const percentOff = data.discountType === "percent" ? Number(data.percentOff ?? data.discountValue ?? 0) : data.percentOff
+      const amountOffCents =
+        data.discountType === "fixed_amount"
+          ? Math.round(Number(data.amountOffCents ?? data.discountValue) * (String(data.discountValue ?? "").includes(".") || data.amountOffCents == null ? 100 : 1))
+          : data.amountOffCents
+      const expiresOn = data.expiresOn === undefined ? undefined : data.expiresOn?.trim() ? data.expiresOn : null
+      await query(
+        `update public.package_coupons set
+           code = coalesce($2, code),
+           discount_type = coalesce($3, discount_type),
+           percent_off = case when $10::boolean then $4 else percent_off end,
+           amount_off_cents = case when $11::boolean then $5 else amount_off_cents end,
+           use_type = coalesce($6, use_type),
+           max_uses = case when $12::boolean then $7 else max_uses end,
+           expires_on = case when $13::boolean then $8::date else expires_on end,
+           active = coalesce($9, active),
+           updated_at = now()
+         where id = $1`,
+        [
+          req.params.id,
+          data.code ? String(data.code).toUpperCase() : null,
+          data.discountType ?? null,
+          percentOff ?? null,
+          amountOffCents ?? null,
+          data.useType ?? null,
+          data.maxUses ?? null,
+          expiresOn ?? null,
+          typeof data.active === "boolean" ? data.active : null,
+          data.discountType === "percent" || data.percentOff !== undefined || data.discountValue !== undefined,
+          data.discountType === "fixed_amount" || data.amountOffCents !== undefined || data.discountValue !== undefined,
+          data.maxUses !== undefined || data.useType !== undefined,
+          data.expiresOn !== undefined,
+        ]
+      )
     }
+    if (data.packageIds) {
+      await query("delete from public.package_coupon_products where coupon_id = $1", [req.params.id])
+      for (const productId of data.packageIds) {
+        await query("insert into public.package_coupon_products (coupon_id, product_id) values ($1,$2)", [req.params.id, productId])
+      }
+    }
+    await recordAudit(session, { action: "coupon.update", entityType: "coupon", entityId: String(req.params.id), summary: "Updated a package coupon." })
     ok(res, { id: req.params.id })
   } catch (error) {
     next(error)
@@ -551,6 +723,7 @@ adminRouter.post("/payments/refund", async (req, res, next) => {
     )
     const payment = await query("select * from public.payments where id = $1", [data.paymentId])
     if (!payment.rowCount) notFound("Payment")
+    if (payment.rows[0].site_id) assertSiteAccess(session, payment.rows[0].site_id)
     if (payment.rows[0].status !== "succeeded") throw pending("Only settled payments can be refunded.")
     const already = await query<{ refunded: string }>(
       "select coalesce(sum(amount_cents),0)::text as refunded from public.payments where booking_id is not distinct from $1 and type = 'refund' and status = 'succeeded' and client_id = $2 and created_at >= $3",
@@ -559,12 +732,24 @@ adminRouter.post("/payments/refund", async (req, res, next) => {
     const remaining = payment.rows[0].amount_cents - Number(already.rows[0].refunded)
     const amountCents = data.amountCents ?? remaining
     if (amountCents <= 0 || amountCents > remaining) throw pending("A refund cannot exceed the settled amount.")
+    let refundProvider = "internal"
+    if (payment.rows[0].provider === "stripe") {
+      if (!stripeConfigured() || !payment.rows[0].provider_reference) {
+        pending("Stripe refunds stay pending until Stripe is connected. No refund has been issued.")
+      }
+      await getStripe().refunds.create({
+        payment_intent: payment.rows[0].provider_reference,
+        amount: amountCents,
+      })
+      refundProvider = "stripe"
+    }
     const refund = await query(
       `insert into public.payments (client_id, booking_id, type, status, channel, amount_cents, provider, created_by, note, site_id)
-       values ($1,$2,'refund','succeeded',$3,$4,'internal',$5,$6,$7) returning id`,
-      [payment.rows[0].client_id, payment.rows[0].booking_id, payment.rows[0].channel, amountCents, session.userId, data.reason, payment.rows[0].site_id]
+       values ($1,$2,'refund','succeeded',$3,$4,$5,$6,$7,$8) returning id`,
+      [payment.rows[0].client_id, payment.rows[0].booking_id, payment.rows[0].channel, amountCents, refundProvider, session.userId, data.reason, payment.rows[0].site_id]
     )
     await recordAudit(session, { action: "payment.refund", entityType: "payment", entityId: data.paymentId, summary: data.reason })
+    if (payment.rows[0].client_id) await notifyRefund(refund.rows[0].id, amountCents, payment.rows[0].client_id)
     ok(res, { id: refund.rows[0].id })
   } catch (error) {
     next(error)
@@ -576,7 +761,10 @@ adminRouter.get("/reports/overview", async (req, res, next) => {
     const session = await requireCapability(req, "reports.view")
     const from = String(req.query.from ?? "")
     const to = String(req.query.to ?? "")
-    const sites = session.role === "admin" || session.role === "manager" ? null : session.siteIds
+    const managerAll = session.role === "manager"
+      ? Boolean((await query<{ report_all_sites: boolean }>("select report_all_sites from public.staff_users where id = $1", [session.userId])).rows[0]?.report_all_sites)
+      : false
+    const sites = session.role === "admin" || managerAll ? null : session.siteIds
     const rows = await query(
       `select b.site_id, c.service_line, count(*)::int as bookings,
               count(*) filter (where b.status = 'no_show')::int as no_shows,
@@ -622,25 +810,9 @@ adminRouter.get("/reports/overview", async (req, res, next) => {
   }
 })
 
-const XERO_PLACEHOLDERS = [
-  ["xero-map-1", "Stripe takings"],
-  ["xero-map-2", "Portal takings"],
-  ["xero-map-3", "Stripe fees"],
-  ["xero-map-4", "Refunds"],
-  ["xero-map-5", "Lightspeed sales"],
-] as const
-
 adminRouter.get("/xero-mappings", async (req, res, next) => {
   try {
     await requireCapability(req, "integrations.view")
-    for (const [id, transactionType] of XERO_PLACEHOLDERS) {
-      await query(
-        `insert into public.xero_mappings (id, transaction_type, account_name, tax_rate_name, tracking_category)
-         values ($1,$2,'Placeholder','Placeholder','Site')
-         on conflict (id) do nothing`,
-        [id, transactionType]
-      )
-    }
     const rows = await query("select * from public.xero_mappings order by id")
     ok(res, rows.rows.map((row) => ({
       id: row.id,

@@ -5,6 +5,9 @@ import { query } from "../../database/pool.js"
 import { requireAuth } from "../../middleware/auth.js"
 import { addDays } from "../../shared/dates.js"
 import { ok } from "../../shared/http.js"
+import { recordAudit } from "../audit/audit.js"
+import { notify } from "../notifications/notify.js"
+import { operationalTemplate } from "../mail/templates.js"
 import { parseInput } from "../../shared/validate.js"
 import { hasCapability, requireCapability, requireSession } from "../auth/session.js"
 import { listSites } from "../catalogue/catalogue.service.js"
@@ -35,7 +38,10 @@ reportsRouter.use(requireAuth)
 
 async function allowedSites(req: Parameters<typeof requireSession>[0]) {
   const session = await requireCapability(req, "reports.view")
-  const all = session.role === "admin" || (await hasCapability(session, "reports.all_sites"))
+  const staff = session.role === "manager"
+    ? await query<{ report_all_sites: boolean }>("select report_all_sites from public.staff_users where id = $1", [session.userId])
+    : { rows: [{ report_all_sites: false }] }
+  const all = session.role === "admin" || (await hasCapability(session, "reports.all_sites")) || Boolean(staff.rows[0]?.report_all_sites)
   const sites = await listSites()
   return all ? sites : sites.filter((site) => session.siteIds.includes(site.id))
 }
@@ -71,7 +77,9 @@ reportsRouter.get("/filters", async (req, res, next) => {
     ok(res, {
       sites: sites.map((site) => ({ id: site.id, name: site.name })),
       serviceLines: LINES.map((id) => ({ id, label: SERVICE_LINE_LABELS[id] })),
-      managerScope: session.role === "manager" ? ((await hasCapability(session, "reports.all_sites")) ? "all" : "assigned") : null,
+      managerScope: session.role === "manager"
+        ? ((await query<{ report_all_sites: boolean }>("select report_all_sites from public.staff_users where id = $1", [session.userId])).rows[0]?.report_all_sites || (await hasCapability(session, "reports.all_sites")) ? "all" : "assigned")
+        : null,
       refreshedAt: new Date().toISOString(),
     })
   } catch (error) {
@@ -106,6 +114,58 @@ reportsRouter.post("/deposits", async (req, res, next) => {
 reportsRouter.post("/lapsed", async (req, res, next) => {
   try {
     ok(res, await lapsedReport(await windowOf(req)))
+  } catch (error) {
+    next(error)
+  }
+})
+
+reportsRouter.post("/scope", async (req, res, next) => {
+  try {
+    const session = await requireCapability(req, "reports.view")
+    if (session.role !== "manager" && session.role !== "admin") {
+      const { forbidden } = await import("../../shared/errors.js")
+      forbidden("Only managers can change report scope.")
+    }
+    const data = parseInput(z.object({ allSites: z.boolean() }), req.body)
+    if (session.role === "manager") {
+      await query("update public.staff_users set report_all_sites = $2, updated_at = now() where id = $1", [session.userId, data.allSites])
+    }
+    await recordAudit(session, { action: "reports.scope", entityType: "staff", entityId: session.userId, summary: data.allSites ? "Enabled all-sites reports." : "Limited reports to assigned sites." })
+    ok(res, { allSites: data.allSites })
+  } catch (error) {
+    next(error)
+  }
+})
+
+reportsRouter.post("/lapsed/notify", async (req, res, next) => {
+  try {
+    const session = await requireCapability(req, "reports.view")
+    const data = parseInput(z.object({ clientId: z.string().uuid().optional(), email: z.string().email(), name: z.string().optional(), service: z.string().optional() }), req.body)
+    const client = data.clientId
+      ? await query<{ id: string; email: string; first_name: string }>("select id, email, first_name from public.clients where id = $1", [data.clientId])
+      : await query<{ id: string; email: string; first_name: string }>("select id, email, first_name from public.clients where lower(email) = lower($1)", [data.email])
+    if (!client.rowCount) {
+      const { notFound } = await import("../../shared/errors.js")
+      notFound("Client")
+    }
+    const summary = `Hi ${data.name ?? client.rows[0].first_name}, it has been a while since ${data.service ?? "your last visit"}. We would love to see you back at Dogs in Town.`
+    const notified = await notify({
+      recipientKind: "client",
+      recipientId: client.rows[0].id,
+      email: client.rows[0].email,
+      type: "account.lapsed",
+      category: "account",
+      title: "We would love to see you back",
+      body: summary,
+      href: "/book",
+      idempotencyKey: `lapsed:${client.rows[0].id}:${new Date().toISOString().slice(0, 10)}`,
+      template: operationalTemplate(summary),
+    })
+    await recordAudit(session, { action: "reports.lapsed_email", entityType: "client", entityId: client.rows[0].id, summary: "Queued a lapsed-customer notification." })
+    ok(res, {
+      queued: true,
+      emailStatus: notified && "emailStatus" in notified ? notified.emailStatus : notified?.duplicate ? "duplicate" : "skipped",
+    })
   } catch (error) {
     next(error)
   }
@@ -153,10 +213,12 @@ reportsRouter.post("/daily", async (req, res, next) => {
 
 reportsRouter.get("/export", async (req, res, next) => {
   try {
-    await requireCapability(req, "reports.view")
-    const from = String(req.query.from ?? "")
-    const to = String(req.query.to ?? "")
-    const siteIds = typeof req.query.siteIds === "string" ? req.query.siteIds.split(",").filter(Boolean) : undefined
+    if (!req.query.from) req.query.from = "1970-01-01"
+    if (!req.query.to) req.query.to = "2999-12-31"
+    const window = await windowOf(req)
+    const from = window.from
+    const to = window.to
+    const siteIds = window.siteIds
     const rows = await query(
       `select b.reference, b.status, b.start_at, b.site_id, b.price_cents, c.name as service_name
        from public.bookings b

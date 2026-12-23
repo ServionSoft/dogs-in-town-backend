@@ -121,7 +121,17 @@ export async function createAppSession(authUserId: string) {
   return token
 }
 
+export async function revokeAppSessions(authUserId: string) {
+  await query("update public.app_sessions set expires_at = now() where auth_user_id = $1 and expires_at > now()", [authUserId])
+}
+
 export async function signOut(accessToken: string) {
+  if (accessToken.startsWith("app.")) {
+    const crypto = await import("node:crypto")
+    const tokenHash = crypto.createHash("sha256").update(accessToken).digest("hex")
+    await query("update public.app_sessions set expires_at = now() where token_hash = $1", [tokenHash])
+    return
+  }
   await fetch(`${env.supabaseUrl}/auth/v1/logout`, {
     method: "POST",
     headers: {

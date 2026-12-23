@@ -24,8 +24,11 @@ type CategoryRow = {
 }
 
 export async function listSites() {
-  const sites = await query("select * from public.sites where deleted_at is null order by name")
-  const mappings = await query<{ site_id: string; category_id: string }>("select site_id, category_id from public.site_categories")
+  const [sites, mappings, capacities] = await Promise.all([
+    query("select * from public.sites where deleted_at is null order by name"),
+    query<{ site_id: string; category_id: string }>("select site_id, category_id from public.site_categories"),
+    query<{ site_id: string; day_capacity: number }>("select site_id, day_capacity from public.site_capacity"),
+  ])
   return sites.rows.map((site) => ({
     id: site.id,
     name: site.name,
@@ -37,6 +40,7 @@ export async function listSites() {
     acuityCalendarId: site.acuity_calendar_id,
     categoryIds: mappings.rows.filter((row) => row.site_id === site.id).map((row) => row.category_id),
     imageUrl: site.image_url,
+    dayCapacity: capacities.rows.find((row) => row.site_id === site.id)?.day_capacity ?? 0,
   }))
 }
 
@@ -80,6 +84,7 @@ async function addOnIdsFor(categoryId: string) {
 }
 
 export async function mapCategory(row: CategoryRow) {
+  const [weightBands, variants, addOnIds] = await Promise.all([bandsFor(row.id), variantsFor(row.id), addOnIdsFor(row.id)])
   return {
     id: row.id,
     slug: row.slug,
@@ -95,9 +100,9 @@ export async function mapCategory(row: CategoryRow) {
     requiresIntro: row.requires_intro,
     minWeightKg: row.min_weight_kg === null ? null : Number(row.min_weight_kg),
     minNoticeDays: row.min_notice_days,
-    weightBands: await bandsFor(row.id),
-    variants: await variantsFor(row.id),
-    addOnIds: await addOnIdsFor(row.id),
+    weightBands,
+    variants,
+    addOnIds,
     rules: row.rules,
     calendarName: row.calendar_name,
     sortOrder: row.sort_order,
@@ -127,9 +132,9 @@ export async function getCategory(match: { id?: string; slug?: string }, publicO
   const row = rows.rows[0]
   if (!row || (publicOnly && !row.visible)) notFound("Service")
   const category = await mapCategory(row)
-  const addOns = await listAddOns()
-  const sites = (await listSites()).filter((site) => site.categoryIds.includes(category.id))
-  return { category, addOns: addOns.filter((addOn) => category.addOnIds.includes(addOn.id)), sites }
+  const [addOns, sites] = await Promise.all([listAddOns(), listSites()])
+  const offered = sites.filter((site) => site.categoryIds.includes(category.id))
+  return { category, addOns: addOns.filter((addOn) => category.addOnIds.includes(addOn.id)), sites: offered }
 }
 
 export async function listAddOns() {
@@ -229,6 +234,8 @@ export async function listTransportZones() {
     hubSiteId: zone.hub_site_id,
     name: zone.name,
     suburbs: suburbs.rows.filter((row) => row.zone_id === zone.id).map((row) => row.suburb),
+    pickupWindow: zone.pickup_window,
+    dropoffWindow: zone.dropoff_window,
   }))
 }
 

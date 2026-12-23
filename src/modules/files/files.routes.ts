@@ -107,6 +107,28 @@ filesRouter.delete("/dogs/:dogId/documents/:documentId", async (req, res, next) 
   }
 })
 
+filesRouter.post("/memberships/:membershipId/pause-proof", upload.single("file"), async (req, res, next) => {
+  try {
+    const session = requireSession(req)
+    const clientId = effectiveClientId(session)
+    const membership = await query("select id from public.memberships where id = $1 and client_id = $2", [req.params.membershipId, clientId])
+    if (!membership.rowCount) notFound("Membership")
+    if (!req.file) validation("Choose a proof file.")
+    const mime = sniffMime(req.file.buffer, req.file.mimetype)
+    if (!ALLOWED["approval-proofs"].includes(mime)) validation("Use a PDF, JPG, PNG or WebP file.")
+    const objectPath = `${clientId}/pause/${req.params.membershipId}/${randomUUID()}`
+    await uploadObject("approval-proofs", objectPath, req.file.buffer, mime)
+    const file = await query<{ id: string }>(
+      `insert into public.file_assets (owner_client_id, uploaded_by, bucket, object_path, file_name, mime_type, size_bytes, kind)
+       values ($1,$2,'approval-proofs',$3,$4,$5,$6,'pause_proof') returning id`,
+      [clientId, session.userId, objectPath, req.file.originalname, mime, req.file.size]
+    )
+    ok(res, { id: file.rows[0].id, fileName: req.file.originalname }, 201)
+  } catch (error) {
+    next(error)
+  }
+})
+
 filesRouter.post("/grooming/:bookingId/photo", upload.single("file"), async (req, res, next) => {
   try {
     const session = requireSession(req)

@@ -16,6 +16,13 @@ Never commit `.env`. Copy from `.env.example`.
 | `SUPABASE_JWT_AUD` | Expected JWT audience, default `authenticated` |
 | `SEED_DEV_ACCOUNTS` | Must stay `false` outside local seed |
 | `SEED_DEV_PASSWORD` | Local staff seed password only |
+| `PUBLIC_APP_URL` | Frontend origin used in invite and Stripe return URLs |
+| `SMTP_*` / `RESEND_API_KEY` / `SMTP_FROM` | OTP, verification, reset, invite, booking, payment and account mail |
+| `ACUITY_USER_ID` / `ACUITY_API_KEY` | Acuity availability and appointments |
+| `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` | Stripe Checkout and webhooks |
+| `XERO_*`, `LIGHTSPEED_*`, `MAILCHIMP_*` | Accounting, POS and marketing adapters. Lightspeed sale posting also needs `LIGHTSPEED_EDITION=retail_r` and the confirmed account, register, shop, item and payment-type ids. |
+| `GA4_*`, `META_*`, `WHATSAPP_*`, `DEPUTY_*` | Analytics, ads, messaging and optional roster |
+| `SHOP_URL` | Marks the Shopify Shop Online link as configured. No Shopify API is used. |
 
 ## Frontend
 

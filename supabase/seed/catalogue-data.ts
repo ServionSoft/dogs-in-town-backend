@@ -63,9 +63,11 @@ export const ADD_ONS = [
   { id: "tip-3", name: "Tip $3", group: "tips", priceCents: 300, isFromPrice: false, paymentTiming: "at_booking" },
   { id: "tip-5", name: "Tip $5", group: "tips", priceCents: 500, isFromPrice: false, paymentTiming: "at_booking" },
   { id: "tip-10", name: "Tip $10", group: "tips", priceCents: 1000, isFromPrice: false, paymentTiming: "at_booking" },
+  { id: "flea-standard", name: "Flea procedure (XS–Standard)", group: "grooming", priceCents: 2000, isFromPrice: false, paymentTiming: "in_store" },
+  { id: "flea-large", name: "Flea procedure (Large)", group: "grooming", priceCents: 3000, isFromPrice: false, paymentTiming: "in_store" },
 ]
 
-const GROOMING_ADD_ONS = ADD_ONS.map((addOn) => addOn.id)
+const GROOMING_ADD_ONS = ADD_ONS.filter((addOn) => ["grooming", "extras", "tips", "transport"].includes(addOn.group)).map((addOn) => addOn.id)
 const DAYCARE_ADD_ONS = ["brush-teeth", "nail-filing-addon", "name-tag", "paw-balm", "report-card", "tip-3", "tip-5", "tip-10"]
 const GROOMING_RULES = [
   "Grooming slots run hourly from 8am to 2pm.",
@@ -176,9 +178,9 @@ export const GIFT_CARD_PRODUCTS = [
 ]
 
 export const TRANSPORT_ZONES = [
-  { id: "zone-alexandria", hubSiteId: "alexandria", name: "Alexandria run", suburbs: ["Alexandria", "Erskineville", "Redfern", "Newtown", "St Peters"] },
-  { id: "zone-marrickville", hubSiteId: "marrickville", name: "Marrickville run", suburbs: ["Marrickville", "Dulwich Hill", "Stanmore", "Petersham", "Enmore"] },
-  { id: "zone-zetland", hubSiteId: "zetland", name: "Zetland run", suburbs: ["Zetland", "Waterloo", "Rosebery", "Beaconsfield", "Kensington"] },
+  { id: "zone-alexandria", hubSiteId: "alexandria", name: "Alexandria run", pickupWindow: "7:00–9:30am", dropoffWindow: "2:00–5:00pm", suburbs: ["Alexandria", "Erskineville", "Redfern", "Newtown", "St Peters"] },
+  { id: "zone-marrickville", hubSiteId: "marrickville", name: "Marrickville run", pickupWindow: "7:00–9:30am", dropoffWindow: "2:00–5:00pm", suburbs: ["Marrickville", "Dulwich Hill", "Stanmore", "Petersham", "Enmore"] },
+  { id: "zone-zetland", hubSiteId: "zetland", name: "Zetland run", pickupWindow: "7:00–9:30am", dropoffWindow: "2:00–5:00pm", suburbs: ["Zetland", "Waterloo", "Rosebery", "Beaconsfield", "Kensington"] },
 ]
 
 const RUPERT = ["No", "Arriving with Rupert Pet Rides", "Departing with Rupert Pet Rides", "Both ways"]

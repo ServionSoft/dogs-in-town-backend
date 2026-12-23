@@ -45,6 +45,7 @@ See `.env.example` and `docs/env.md`.
 - `npm run migrate` — apply SQL migrations
 - `npm run seed` — seed catalogue
 - `npm run test` — API tests
+- `npm run import:migration` — import `clients.json` from `MIGRATION_SOURCE_DIR`
 
 ## Docs
 
@@ -58,5 +59,6 @@ See `.env.example` and `docs/env.md`.
 - `docs/e2e.md`
 - `docs/limitations.md`
 - `docs/phase-1-report.md`
+- `docs/delivery-report.md`
 
-Phase 1 keeps Acuity availability and Stripe charges pending. It does not store card data.
+Acuity and Stripe stay fail-closed until credentials are supplied. The API does not store card data.

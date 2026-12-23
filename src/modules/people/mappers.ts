@@ -30,6 +30,8 @@ export async function mapClient(row: Record<string, unknown>) {
     acuityClientId: row.acuity_client_id,
     createdAt: new Date(String(row.created_at)).toISOString(),
     notes: row.notes,
+    emailVerified: Boolean(row.email_verified_at),
+    active: row.active !== false,
   }
 }
 

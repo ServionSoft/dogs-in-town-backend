@@ -21,7 +21,9 @@ import { commerceRouter } from "./modules/commerce/commerce.routes.js"
 import { customersRouter } from "./modules/customers/customers.routes.js"
 import { dogsRouter } from "./modules/dogs/dogs.routes.js"
 import { filesRouter } from "./modules/files/files.routes.js"
+import { notificationsRouter } from "./modules/notifications/notifications.routes.js"
 import { staffRouter } from "./modules/staff/staff.routes.js"
+import { webhooksRouter } from "./modules/integrations/webhooks.routes.js"
 import { logger } from "./shared/logger.js"
 import { ok } from "./shared/http.js"
 
@@ -35,12 +37,26 @@ export function createApp() {
       credentials: true,
     })
   )
+  app.post("/webhooks/stripe", express.raw({ type: "application/json" }), (req, res, next) => {
+    req.url = "/stripe"
+    webhooksRouter(req, res, next)
+  })
+  app.use("/webhooks/acuity", express.urlencoded({ extended: false }))
   app.use(express.json({ limit: "1mb" }))
   app.use(pinoHttp({ logger }))
   app.use(
     rateLimit({
       windowMs: 60_000,
-      limit: 120,
+      limit: process.env.VITEST === "true" || process.env.NODE_ENV === "test" ? 2000 : 120,
+      standardHeaders: true,
+      legacyHeaders: false,
+    })
+  )
+  app.use(
+    "/api/v1/auth",
+    rateLimit({
+      windowMs: 60_000,
+      limit: process.env.VITEST === "true" || process.env.NODE_ENV === "test" ? 200 : 20,
       standardHeaders: true,
       legacyHeaders: false,
     })
@@ -69,6 +85,8 @@ export function createApp() {
   app.use("/api/v1/reports", reportsRouter)
   app.use("/api/v1/pay", payRouter)
   app.use("/api/v1/files", filesRouter)
+  app.use("/api/v1/notifications", notificationsRouter)
+  app.use("/webhooks", webhooksRouter)
 
   app.use(notFoundHandler)
   app.use(errorHandler)

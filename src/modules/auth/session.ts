@@ -1,7 +1,7 @@
 import type { Request } from "express"
 
 import { query } from "../../database/pool.js"
-import { forbidden, unauthorized } from "../../shared/errors.js"
+import { AppError, forbidden, unauthorized } from "../../shared/errors.js"
 import { ROLE_CAPABILITIES, type Capability, type Role } from "./permissions.js"
 
 export type Session = {
@@ -13,6 +13,8 @@ export type Session = {
   activeSiteId: string | null
   impersonatingClientId: string | null
   email: string
+  emailVerified: boolean
+  active: boolean
 }
 
 declare global {
@@ -64,6 +66,20 @@ export function effectiveClientId(session: Session) {
   if (session.impersonatingClientId) return session.impersonatingClientId
   if (session.role === "client") return session.userId
   forbidden("Sign in as a client to continue.")
+}
+
+export async function requireVerifiedClient(session: Session) {
+  if (session.role !== "client" || session.impersonatingClientId) return
+  const client = await query<{ active: boolean; email_verified_at: Date | null }>(
+    "select active, email_verified_at from public.clients where id = $1 and deleted_at is null",
+    [session.userId]
+  )
+  if (!client.rowCount || !client.rows[0].active) {
+    throw new AppError(403, "ACCOUNT_DISABLED", "This account has been disabled.")
+  }
+  if (!client.rows[0].email_verified_at) {
+    throw new AppError(403, "EMAIL_NOT_VERIFIED", "Verify your email before booking or purchasing.")
+  }
 }
 
 export async function assertClientAccess(session: Session, clientId: string) {

@@ -10,7 +10,7 @@ Capabilities are loaded from `public.role_capabilities`, with the in-code matrix
 
 1. Password login uses Supabase Auth `grant_type=password` with the publishable key.
 2. The API then loads the matching `staff_users` or `clients` row.
-3. The portal stores `dit.session` and `dit.auth.tokens`.
+3. The API sets `HttpOnly` cookies `dit.access` and `dit.refresh`. The portal keeps `dit.session` for display and no longer stores access tokens in `localStorage`. Bearer tokens remain accepted for API tests.
 
 Admin sessions receive every site id so `/staff/today` can load. Staff without a site assignment cannot open site-scoped boards.
 
@@ -26,7 +26,11 @@ Do not treat that as a reason to weaken RLS.
 
 ## Email codes
 
-Sign-in, claim and password-reset codes are stored as bcrypt hashes in `auth_challenges`. The API returns `devCode: null`. Email delivery is not implemented, so a user cannot complete those flows from an inbox yet.
+Sign-in, claim, password-reset, email-verification and account-recovery codes are generated with `crypto.randomInt`, stored as bcrypt hashes, expire after 15 minutes and lock after 5 failed attempts. The API returns `devCode: null`. Delivery uses SMTP or Resend when configured. Logout, password changes and account deactivation revoke `app.` sessions.
+
+Customer registration creates the account and session, then sends a welcome verification code. Login is allowed before verification. Booking and purchases require `email_verified_at`. Existing claimed clients were backfilled as verified. Deactivated customers cannot sign in until they complete `/recover`. An inactive session cookie does not block public recover, reset or login routes. Staff deactivation blocks authenticated requests even if a token is still unexpired.
+
+Auth events write audit rows for register, logout, email verification, password reset, recovery, self-deactivation and staff invite acceptance. OTP ledger bodies stay redacted.
 
 Email-code verify issues an application session token prefixed for `app_sessions`.
 
@@ -43,4 +47,4 @@ Staff with `login_on_behalf` can start and end an impersonation session. The por
 
 ## Staff invites
 
-`POST /admin/staff` inserts a staff row and site assignments. It does not create an Auth user and does not send email. The invited person cannot sign in until an Auth account exists.
+`POST /admin/staff` inserts a staff row, site assignments and a hashed invite. When mail is configured, the invite email links to `/staff/activate`. Activation creates the Auth user and signs the staff member in.

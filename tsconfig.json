@@ -13,6 +13,6 @@
     "resolveJsonModule": true,
     "types": ["node"]
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "supabase/**/*.ts"],
+  "include": ["src/**/*.ts", "tests/**/*.ts", "supabase/**/*.ts", "scripts/**/*.ts"],
   "exclude": ["node_modules", "dist"]
 }

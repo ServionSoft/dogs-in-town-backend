@@ -1,33 +1,22 @@
 # Limitations
 
-Phase 1 is not production-complete.
+The portal is connected to the Express API and Postgres. Live third-party systems are not connected in this environment because the client has not supplied credentials.
 
-## Blockers for live booking and payment
+## External blockers
 
-- Acuity is disconnected. The customer wizard cannot choose a time.
-- Stripe is disconnected. The API will not claim a card charge succeeded.
-- Reschedule, package, membership and gift-card purchase stay `INTEGRATION_PENDING`.
+- Acuity credentials are absent. Availability returns no slots. Staff cannot confirm a request, because confirmation now requires an Acuity appointment.
+- Stripe keys are absent. Card checkout, purchases, pay links and staff card charges fail closed. No successful card payment is recorded.
+- Mail (SMTP or Resend) is absent. OTP, verification, claim, reset, invite and other transactional emails cannot be delivered until mail is configured. In-app notifications still persist. Email rows stay `not_configured` rather than `accepted`. The retry job can send stored transactional messages after mail is connected. Redacted OTP rows are not retried.
+- Xero, Lightspeed, Mailchimp, GA4, Meta, WhatsApp Cloud API and Deputy credentials are absent. Adapters and health checks exist; posting and sync stay disconnected.
+- Shopify remains an external Shop Online link only.
 
-## Auth and messaging
+## Remaining product constraints
 
-- Secret-key Auth admin and Data API calls return 401. User creation uses SQL.
-- OTP, claim and reset emails are not sent. `devCode` is always `null`.
-- Staff invite creates a database row only. It does not create an Auth user or send mail.
-- Optional `seed:dev` staff accounts are off unless explicitly enabled.
-
-## Product gaps
-
-- Checkout still renders the original mock hosted-card widget. Payment calls fail closed.
-- `lib/mock` remains in the frontend repo for leftover demo/dev screens. Production `lib/api` modules call HTTP or throw pending errors.
-- Restore catalogue from admin is forbidden; catalogue changes go through seed or admin patches.
-- Some catalogue audit writes are missing for add-on, package and membership patches.
-- Staff decline does not write an audit row.
-- Reports include requested bookings that are not cancelled. Test and verification requests therefore appear in overview totals.
-- Client file address can render as empty punctuation when address fields are blank.
-- Pre-existing hydration warnings remain on Logo, catalogue and login.
-
-## Operations
-
-- The API database role bypasses RLS. Do not expose that connection string.
-- Rate limit is 120 requests per minute per process.
-- Tests and browser verification created throwaway `@example.com` records in the connected database.
+- Catalogue Acuity calendar and appointment-type ids must be mapped before live availability works, even after credentials are added.
+- Xero posting needs accountant-approved mapping and a tenant token.
+- Lightspeed posting stays pending until `LIGHTSPEED_EDITION=retail_r` and the account, register, shop, item and payment-type mapping are confirmed.
+- Data migration, production hosting, backups and CI/CD are delivery items that still need client environments.
+- Next.js 16.4.4 has a published security advisory. Upgrade only after approval.
+- The API database role bypasses RLS. Server-side authorisation is the live control. Do not expose the connection string.
+- Unused frontend `lib/mock` modules remain in the repository. Production pages call the API.
+- There is no Playwright suite. Journey checks are recorded in `docs/e2e.md`.

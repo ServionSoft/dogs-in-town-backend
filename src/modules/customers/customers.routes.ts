@@ -6,8 +6,12 @@ import { requireAuth } from "../../middleware/auth.js"
 import { notFound } from "../../shared/errors.js"
 import { ok } from "../../shared/http.js"
 import { parseInput } from "../../shared/validate.js"
+import { recordAudit } from "../audit/audit.js"
 import { assertClientAccess, effectiveClientId, requireCapability, requireSession } from "../auth/session.js"
+import { revokeAppSessions } from "../auth/supabase-auth.js"
+import { notifyClientAccount } from "../notifications/events.js"
 import { mapClient, mapDog, walletBalance } from "../people/mappers.js"
+import { toSummary } from "../bookings/bookings.service.js"
 
 const mobile = z
   .string()
@@ -65,9 +69,10 @@ customersRouter.get("/me/dashboard", async (req, res, next) => {
       [clientId]
     )
     const now = new Date().toISOString()
-    const nextBooking = bookings.rows.find(
+    const nextBookingRow = bookings.rows.find(
       (booking) => ["confirmed", "checked_in", "ready_for_pickup"].includes(booking.status) && new Date(booking.end_at).toISOString() >= now
     )
+    const nextBooking = nextBookingRow ? await toSummary(nextBookingRow) : null
     const passes = await query(
       `select p.*, pr.name from public.package_passes p
        join public.package_products pr on pr.id = p.product_id
@@ -86,38 +91,7 @@ customersRouter.get("/me/dashboard", async (req, res, next) => {
     )
     ok(res, {
       firstName: client.rows[0].first_name,
-      nextBooking: nextBooking
-        ? {
-            id: nextBooking.id,
-            reference: nextBooking.reference,
-            groupId: nextBooking.group_id,
-            status: nextBooking.status,
-            source: nextBooking.source,
-            startAt: new Date(nextBooking.start_at).toISOString(),
-            endAt: new Date(nextBooking.end_at).toISOString(),
-            nights: nextBooking.nights,
-            siteId: nextBooking.site_id,
-            siteName: nextBooking.site_name,
-            categoryId: nextBooking.category_id,
-            categoryName: nextBooking.category_name,
-            serviceLine: nextBooking.service_line,
-            flow: nextBooking.flow,
-            variantName: nextBooking.variant_name,
-            clientId: nextBooking.client_id,
-            clientName: `${nextBooking.first_name} ${nextBooking.last_name}`,
-            dogId: nextBooking.dog_id,
-            dogName: nextBooking.dog_name ?? `${nextBooking.attendees} people`,
-            attendees: nextBooking.attendees,
-            totalCents: nextBooking.price_cents,
-            depositCents: nextBooking.deposit_cents,
-            paidCents: 0,
-            outstandingCents: nextBooking.price_cents,
-            hasTransport: (nextBooking.transport_legs ?? []).length > 0,
-            isPassRedemption: Boolean(nextBooking.pass_redemption_id),
-            hasCardOnFile: false,
-            dogFlagCount: 0,
-          }
-        : null,
+      nextBooking,
       passes: passes.rows.map((pass) => ({
         id: pass.id,
         name: pass.name,
@@ -166,17 +140,64 @@ customersRouter.patch("/me", async (req, res, next) => {
   }
 })
 
+customersRouter.post("/me/deactivate", async (req, res, next) => {
+  try {
+    const session = requireSession(req)
+    const clientId = effectiveClientId(session)
+    const client = await query<{ auth_user_id: string | null }>("select auth_user_id from public.clients where id = $1", [clientId])
+    if (!client.rowCount) notFound("Client")
+    await query("update public.clients set active = false, updated_at = now() where id = $1", [clientId])
+    if (client.rows[0].auth_user_id) await revokeAppSessions(client.rows[0].auth_user_id)
+    await recordAudit(session, { action: "client.deactivate", entityType: "client", entityId: clientId, summary: "Customer deactivated their account." })
+    await notifyClientAccount(clientId, "Your Dogs in Town account has been deactivated. Use account recovery to restore access.", `account.deactivated:${clientId}:${Date.now()}`)
+    ok(res, { active: false })
+  } catch (error) {
+    next(error)
+  }
+})
+
+customersRouter.patch("/:id/status", async (req, res, next) => {
+  try {
+    const session = await requireCapability(req, "login_on_behalf")
+    await assertClientAccess(session, req.params.id)
+    const data = parseInput(z.object({ active: z.boolean() }), req.body)
+    const client = await query<{ auth_user_id: string | null; home_site_id: string }>(
+      "select auth_user_id, home_site_id from public.clients where id = $1 and deleted_at is null",
+      [req.params.id]
+    )
+    if (!client.rowCount) notFound("Client")
+    await query("update public.clients set active = $2, updated_at = now() where id = $1", [req.params.id, data.active])
+    if (!data.active && client.rows[0].auth_user_id) await revokeAppSessions(client.rows[0].auth_user_id)
+    await notifyClientAccount(
+      String(req.params.id),
+      data.active ? "Your Dogs in Town account has been reactivated." : "Your Dogs in Town account has been deactivated. Use account recovery to restore access.",
+      `account.status:${req.params.id}:${data.active}:${Date.now()}`
+    )
+    await recordAudit(session, {
+      action: data.active ? "client.activate" : "client.deactivate",
+      entityType: "client",
+      entityId: String(req.params.id),
+      summary: data.active ? "Reactivated a client account." : "Deactivated a client account.",
+      siteId: client.rows[0].home_site_id,
+    })
+    ok(res, { id: req.params.id, active: data.active })
+  } catch (error) {
+    next(error)
+  }
+})
+
 customersRouter.get("/", async (req, res, next) => {
   try {
     const session = await requireCapability(req, "clients.view")
     const queryText = String(req.query.query ?? "").trim().toLowerCase()
-    const siteId = typeof req.query.siteId === "string" ? req.query.siteId : null
+    const siteId = typeof req.query.siteId === "string" ? req.query.siteId : session.role === "admin" ? null : session.activeSiteId
     const page = Math.max(1, Number(req.query.page ?? 1))
     const pageSize = Math.min(50, Math.max(1, Number(req.query.pageSize ?? 20)))
     const sites = session.role === "admin" ? null : session.siteIds
     const rows = await query(
       `select c.*, coalesce(array_agg(d.name) filter (where d.id is not null), '{}') as dog_names,
               bool_or(exists(select 1 from public.dog_flags f where f.dog_id = d.id)) as has_flags
+              , exists(select 1 from public.payment_methods pm where pm.client_id = c.id and pm.deleted_at is null) as has_card
        from public.clients c
        left join public.dogs d on d.client_id = c.id and d.deleted_at is null
        where c.deleted_at is null
@@ -195,7 +216,7 @@ customersRouter.get("/", async (req, res, next) => {
         homeSiteId: row.home_site_id,
         dogNames: row.dog_names,
         hasFlags: Boolean(row.has_flags),
-        hasCardOnFile: false,
+        hasCardOnFile: Boolean(row.has_card),
       }))
       .filter((item) => {
         if (!queryText) return true
@@ -211,6 +232,7 @@ customersRouter.get("/", async (req, res, next) => {
 customersRouter.get("/:id/staff", async (req, res, next) => {
   try {
     const session = await requireCapability(req, "clients.view")
+    await assertClientAccess(session, req.params.id)
     const data = await overview(req.params.id)
     const site = await query("select name from public.sites where id = $1", [data.client.homeSiteId])
     const bookings = await query(
@@ -219,15 +241,34 @@ customersRouter.get("/:id/staff", async (req, res, next) => {
        where b.client_id = $1 order by b.start_at desc limit 8`,
       [req.params.id]
     )
+    const passes = await query(
+      `select p.id, p.code, p.status, p.visits_total, p.visits_used, p.expires_at, pr.name
+       from public.package_passes p join public.package_products pr on pr.id = p.product_id
+       where p.client_id = $1 order by p.purchased_at desc`,
+      [req.params.id]
+    )
+    const memberships = await query(
+      `select m.id, m.code, m.status, p.name
+       from public.memberships m join public.membership_plans p on p.id = m.plan_id
+       where m.client_id = $1 order by m.joined_at desc`,
+      [req.params.id]
+    )
+    const cards = await query<{ brand: string; last4: string }>(
+      "select brand, last4 from public.payment_methods where client_id = $1 and deleted_at is null order by is_default desc",
+      [req.params.id]
+    )
+    const addressParts = [data.client.address.line1, data.client.address.suburb, data.client.address.postcode].filter((part) => String(part ?? "").trim())
     ok(res, {
       id: data.client.id,
       name: `${data.client.firstName} ${data.client.lastName}`,
       email: data.client.email,
       phone: data.client.phone,
       notes: data.client.notes,
-      address: `${data.client.address.line1}, ${data.client.address.suburb} ${data.client.address.postcode}`,
+      address: addressParts.join(", "),
       homeSiteName: site.rows[0]?.name ?? data.client.homeSiteId,
       canImpersonate: session.role === "admin" || session.role === "manager",
+      active: data.client.active,
+      emailVerified: data.client.emailVerified,
       dogs: data.dogs.map((dog) => ({
         id: dog.id,
         name: dog.name,
@@ -242,10 +283,22 @@ customersRouter.get("/:id/staff", async (req, res, next) => {
         categoryName: booking.category_name,
         status: booking.status,
       })),
-      passes: [],
-      memberships: [],
+      passes: passes.rows.map((pass) => ({
+        id: pass.id,
+        name: pass.name,
+        code: pass.code,
+        status: pass.status,
+        visitsLeft: pass.visits_total - pass.visits_used,
+        expiresAt: new Date(pass.expires_at).toISOString(),
+      })),
+      memberships: memberships.rows.map((membership) => ({
+        id: membership.id,
+        name: membership.name,
+        code: membership.code,
+        status: membership.status,
+      })),
       walletBalanceCents: data.walletBalanceCents,
-      cards: [],
+      cards: cards.rows.map((card) => ({ brand: card.brand, last4: card.last4 })),
     })
   } catch (error) {
     next(error)

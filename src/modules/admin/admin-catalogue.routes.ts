@@ -7,7 +7,7 @@ import { notFound, validation } from "../../shared/errors.js"
 import { ok } from "../../shared/http.js"
 import { parseInput } from "../../shared/validate.js"
 import { recordAudit } from "../audit/audit.js"
-import { requireCapability } from "../auth/session.js"
+import { requireCapability, requireSession } from "../auth/session.js"
 import { currentTerms, getRules, listIntakeQuestions, listPackageCategories, listPackageProducts } from "../catalogue/catalogue.service.js"
 
 const dollars = z.union([z.number().int().nonnegative(), z.string()]).transform((value) =>
@@ -30,6 +30,7 @@ adminCatalogueRouter.patch("/sites/:id", async (req, res, next) => {
         categoryIds: z.array(z.string()).min(1),
         isTransportHub: z.boolean(),
         acuityCalendarId: z.string().trim().max(80),
+        dayCapacity: z.number().int().min(1).max(500),
       }),
       req.body
     )
@@ -40,6 +41,11 @@ adminCatalogueRouter.patch("/sites/:id", async (req, res, next) => {
         `update public.sites set name=$2, address=$3, suburb=$4, postcode=$5, opening_hours=$6,
            is_transport_hub=$7, acuity_calendar_id=$8, updated_at=now() where id=$1`,
         [req.params.id, data.name, data.address, data.suburb, data.postcode, data.openingHours, data.isTransportHub, data.acuityCalendarId]
+      )
+      await client.query(
+        `insert into public.site_capacity (site_id, day_capacity) values ($1,$2)
+         on conflict (site_id) do update set day_capacity = excluded.day_capacity, updated_at = now()`,
+        [req.params.id, data.dayCapacity]
       )
       await client.query("delete from public.site_categories where site_id = $1", [req.params.id])
       for (const categoryId of data.categoryIds) {
@@ -137,6 +143,7 @@ adminCatalogueRouter.patch("/services/:id/variants/:variantId", async (req, res,
       [req.params.id, req.params.variantId, data.price, data.durationMinutes, data.acuityAppointmentTypeId, data.isFromPrice, data.dogCount]
     )
     if (!updated.rowCount) notFound("Variant")
+    await recordAudit(requireSession(req), { action: "catalogue.update", entityType: "variant", entityId: String(req.params.variantId), summary: "Updated a service variant." })
     ok(res, { id: req.params.variantId })
   } catch (error) {
     next(error)
@@ -158,6 +165,7 @@ adminCatalogueRouter.patch("/services/:id/bands/:bandId", async (req, res, next)
       req.params.bandId,
       data.label,
     ])
+    await recordAudit(requireSession(req), { action: "catalogue.update", entityType: "weight_band", entityId: String(req.params.bandId), summary: "Updated a weight band." })
     ok(res, { id: req.params.bandId })
   } catch (error) {
     next(error)
@@ -188,6 +196,7 @@ adminCatalogueRouter.patch("/add-ons/:id", async (req, res, next) => {
         await client.query("insert into public.category_add_ons (category_id, add_on_id) values ($1,$2)", [categoryId, req.params.id])
       }
     })
+    await recordAudit(requireSession(req), { action: "catalogue.update", entityType: "add_on", entityId: String(req.params.id), summary: `Updated add-on ${data.name}.` })
     ok(res, { id: req.params.id })
   } catch (error) {
     next(error)
@@ -225,6 +234,7 @@ adminCatalogueRouter.patch("/packages/:id", async (req, res, next) => {
         await client.query("insert into public.package_product_categories (product_id, category_id) values ($1,$2)", [req.params.id, categoryId])
       }
     })
+    await recordAudit(requireSession(req), { action: "catalogue.update", entityType: "package", entityId: String(req.params.id), summary: `Updated package ${data.name}.` })
     ok(res, { id: req.params.id })
   } catch (error) {
     next(error)
@@ -240,6 +250,7 @@ adminCatalogueRouter.patch("/memberships/:id", async (req, res, next) => {
       [req.params.id, data.weeklyPrice, data.visitsPerWeek, data.setupFee]
     )
     if (!updated.rowCount) notFound("Membership")
+    await recordAudit(requireSession(req), { action: "catalogue.update", entityType: "membership_plan", entityId: String(req.params.id), summary: "Updated a membership plan." })
     ok(res, { id: req.params.id })
   } catch (error) {
     next(error)
@@ -255,6 +266,7 @@ adminCatalogueRouter.patch("/gift-card-products/:id", async (req, res, next) => 
       data.amount,
     ])
     if (!updated.rowCount) notFound("Gift card")
+    await recordAudit(requireSession(req), { action: "catalogue.update", entityType: "gift_card_product", entityId: String(req.params.id), summary: "Updated a gift card denomination." })
     ok(res, { id: req.params.id })
   } catch (error) {
     next(error)
@@ -302,6 +314,7 @@ adminCatalogueRouter.post("/package-categories", async (req, res, next) => {
       "insert into public.package_categories (id, title, description, image_url, sort_order) values ($1,$2,$3,$4,$5)",
       [id, data.title, data.description, data.imageUrl || null, sort.rows[0].n]
     )
+    await recordAudit(requireSession(req), { action: "catalogue.create", entityType: "package_category", entityId: id, summary: `Created package category ${data.title}.` })
     ok(res, { id }, 201)
   } catch (error) {
     next(error)
@@ -317,6 +330,7 @@ adminCatalogueRouter.patch("/package-categories/:id", async (req, res, next) => 
       [req.params.id, data.title, data.description, data.imageUrl || null]
     )
     if (!updated.rowCount) notFound("Package category")
+    await recordAudit(requireSession(req), { action: "catalogue.update", entityType: "package_category", entityId: String(req.params.id), summary: `Updated package category ${data.title}.` })
     ok(res, { id: req.params.id })
   } catch (error) {
     next(error)
@@ -337,6 +351,7 @@ adminCatalogueRouter.post("/package-categories/:id/move", async (req, res, next)
       await query("update public.package_categories set sort_order=$2 where id=$1", [current.id, swap.sort_order])
       await query("update public.package_categories set sort_order=$2 where id=$1", [swap.id, current.sort_order])
     }
+    await recordAudit(requireSession(req), { action: "catalogue.update", entityType: "package_category", entityId: String(req.params.id), summary: "Reordered a package category." })
     ok(res, { id: req.params.id })
   } catch (error) {
     next(error)
@@ -349,6 +364,7 @@ adminCatalogueRouter.post("/package-categories/:id/archive", async (req, res, ne
     const archived = parseInput(z.object({ archived: z.boolean() }), req.body).archived
     const updated = await query("update public.package_categories set archived=$2, updated_at=now() where id=$1 returning id", [req.params.id, archived])
     if (!updated.rowCount) notFound("Package category")
+    await recordAudit(requireSession(req), { action: "catalogue.update", entityType: "package_category", entityId: String(req.params.id), summary: archived ? "Archived a package category." : "Restored a package category." })
     ok(res, { id: req.params.id, archived })
   } catch (error) {
     next(error)
@@ -391,6 +407,7 @@ adminCatalogueRouter.patch("/rules", async (req, res, next) => {
        where id=1`,
       [data.memberDiscountPercent, data.longWeekendSurchargePercent, dates, data.groomingSeniorAge, data.groomingEntireMaleKg, JSON.stringify(lapsed), chargeLimitCents]
     )
+    await recordAudit(requireSession(req), { action: "catalogue.update", entityType: "rules", entityId: "1", summary: "Updated catalogue rules." })
     ok(res, { chargeLimitCents })
   } catch (error) {
     next(error)
@@ -415,6 +432,7 @@ adminCatalogueRouter.put("/terms/current", async (req, res, next) => {
     const current = await query("select version from public.terms_versions where is_current limit 1")
     if (!current.rowCount) notFound("Terms")
     await query("update public.terms_versions set paragraphs=$2::jsonb, updated_at=now() where version=$1", [current.rows[0].version, JSON.stringify(list)])
+    await recordAudit(requireSession(req), { action: "catalogue.update", entityType: "terms", entityId: current.rows[0].version, summary: "Updated the current terms." })
     ok(res, { version: current.rows[0].version })
   } catch (error) {
     next(error)
@@ -432,6 +450,7 @@ adminCatalogueRouter.post("/terms", async (req, res, next) => {
       "insert into public.terms_versions (version, paragraphs, published_at, is_current) values ($1,$2::jsonb, now(), true)",
       [data.version, JSON.stringify(list)]
     )
+    await recordAudit(requireSession(req), { action: "catalogue.create", entityType: "terms", entityId: data.version, summary: `Published terms ${data.version}.` })
     ok(res, { version: data.version }, 201)
   } catch (error) {
     next(error)
@@ -461,6 +480,7 @@ adminCatalogueRouter.patch("/forms/:id", async (req, res, next) => {
       [req.params.id, data.label, data.kind, data.required, JSON.stringify(data.kind === "select" ? options : []), data.description, data.perBooking, data.hidden]
     )
     if (!updated.rowCount) notFound("Question")
+    await recordAudit(requireSession(req), { action: "catalogue.update", entityType: "form", entityId: String(req.params.id), summary: "Updated an intake question." })
     ok(res, { id: req.params.id })
   } catch (error) {
     next(error)
@@ -493,6 +513,7 @@ adminCatalogueRouter.post("/forms", async (req, res, next) => {
        values ($1,$2,$3,$4,$5,$6,$7::jsonb,$8,$9,$10,$11)`,
       [id, data.serviceLine, questionKey, data.label, data.kind, data.required, JSON.stringify(data.kind === "select" ? options : []), data.description, data.perBooking, data.hidden, count.rows[0].n + 1]
     )
+    await recordAudit(requireSession(req), { action: "catalogue.create", entityType: "form", entityId: id, summary: "Created an intake question." })
     ok(res, { id }, 201)
   } catch (error) {
     next(error)
@@ -502,14 +523,254 @@ adminCatalogueRouter.post("/forms", async (req, res, next) => {
 adminCatalogueRouter.patch("/transport-zones/:id", async (req, res, next) => {
   try {
     await requireCapability(req, "catalogue.manage")
-    const data = parseInput(z.object({ name: z.string().trim().min(2).max(80), suburbs: z.array(z.string()).optional(), suburbsText: z.string().optional() }), req.body)
+    const data = parseInput(
+      z.object({
+        name: z.string().trim().min(2).max(80),
+        suburbs: z.array(z.string()).optional(),
+        suburbsText: z.string().optional(),
+        pickupWindow: z.string().trim().min(3).max(40).optional(),
+        dropoffWindow: z.string().trim().min(3).max(40).optional(),
+      }),
+      req.body
+    )
     const suburbs = data.suburbs ?? (data.suburbsText ?? "").split(/[\n,]/).map((part) => part.trim()).filter(Boolean)
-    await query("update public.transport_zones set name=$2, updated_at=now() where id=$1", [req.params.id, data.name])
+    await query(
+      "update public.transport_zones set name=$2, pickup_window=coalesce($3, pickup_window), dropoff_window=coalesce($4, dropoff_window), updated_at=now() where id=$1",
+      [req.params.id, data.name, data.pickupWindow ?? null, data.dropoffWindow ?? null]
+    )
     await query("delete from public.transport_zone_suburbs where zone_id = $1", [req.params.id])
     for (const suburb of [...new Set(suburbs)]) {
       await query("insert into public.transport_zone_suburbs (zone_id, suburb) values ($1,$2)", [req.params.id, suburb])
     }
+    await recordAudit(requireSession(req), { action: "catalogue.update", entityType: "transport_zone", entityId: String(req.params.id), summary: `Updated transport zone ${data.name}.` })
     ok(res, { id: req.params.id })
+  } catch (error) {
+    next(error)
+  }
+})
+
+function slugId(prefix: string, name: string) {
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40)
+  return `${prefix}-${slug || "item"}-${Date.now().toString(36)}`
+}
+
+adminCatalogueRouter.post("/sites", async (req, res, next) => {
+  try {
+    const session = await requireCapability(req, "catalogue.manage")
+    const data = parseInput(
+      z.object({
+        id: z.string().trim().min(2).max(40).optional(),
+        name: z.string().trim().min(2).max(60),
+        address: z.string().trim().min(3).max(120),
+        suburb: z.string().trim().min(2).max(60),
+        postcode: z.string().regex(/^\d{4}$/),
+        openingHours: z.string().trim().min(3).max(200),
+        categoryIds: z.array(z.string()).min(1),
+        isTransportHub: z.boolean(),
+        acuityCalendarId: z.string().trim().max(80),
+        dayCapacity: z.number().int().min(1).max(500),
+      }),
+      req.body
+    )
+    const id = data.id ?? slugId("site", data.name)
+    await withTransaction(async (client) => {
+      await client.query(
+        `insert into public.sites (id, name, address, suburb, postcode, is_transport_hub, opening_hours, acuity_calendar_id)
+         values ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [id, data.name, data.address, data.suburb, data.postcode, data.isTransportHub, data.openingHours, data.acuityCalendarId]
+      )
+      await client.query("insert into public.site_capacity (site_id, day_capacity) values ($1,$2)", [id, data.dayCapacity])
+      for (const categoryId of data.categoryIds) {
+        await client.query("insert into public.site_categories (site_id, category_id) values ($1,$2)", [id, categoryId])
+      }
+    })
+    await recordAudit(session, { action: "catalogue.create", entityType: "site", entityId: id, summary: `Created site ${data.name}.`, siteId: id })
+    ok(res, { id }, 201)
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminCatalogueRouter.post("/services", async (req, res, next) => {
+  try {
+    const session = await requireCapability(req, "catalogue.manage")
+    const data = parseInput(
+      z.object({
+        name: z.string().trim().min(2).max(80),
+        shortDescription: z.string().trim().min(2).max(280),
+        serviceLine: z.string().trim().min(2).max(40),
+        flow: z.enum(["instant", "request"]),
+        paymentMode: z.enum(["full", "deposit"]),
+        calendarName: z.string().trim().min(2).max(80),
+        priceCents: z.number().int().nonnegative(),
+        durationMinutes: z.number().int().min(15).max(2880),
+      }),
+      req.body
+    )
+    const id = slugId("svc", data.name)
+    const sort = await query("select coalesce(max(sort_order),0)+1 as n from public.service_categories")
+    await withTransaction(async (client) => {
+      await client.query(
+        `insert into public.service_categories (
+           id, slug, name, short_description, service_line, flow, payment_mode, calendar_name, sort_order, visible
+         ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,true)`,
+        [id, id, data.name, data.shortDescription, data.serviceLine, data.flow, data.paymentMode, data.calendarName, sort.rows[0].n]
+      )
+      await client.query(
+        `insert into public.service_variants (id, category_id, name, price_cents, dog_count, duration_minutes, sort_order)
+         values ($1,$2,$3,$4,1,$5,1)`,
+        [`${id}-1`, id, data.name, data.priceCents, data.durationMinutes]
+      )
+    })
+    await recordAudit(session, { action: "catalogue.create", entityType: "category", entityId: id, summary: `Created service ${data.name}.` })
+    ok(res, { id }, 201)
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminCatalogueRouter.post("/add-ons", async (req, res, next) => {
+  try {
+    const session = await requireCapability(req, "catalogue.manage")
+    const data = parseInput(
+      z.object({
+        name: z.string().trim().min(2).max(80),
+        groupName: z.string().trim().min(2).max(40),
+        priceCents: z.number().int().nonnegative(),
+        isFromPrice: z.boolean(),
+        paymentTiming: z.enum(["at_booking", "in_store"]),
+        categoryIds: z.array(z.string()).default([]),
+      }),
+      req.body
+    )
+    const id = slugId("addon", data.name)
+    await withTransaction(async (client) => {
+      await client.query(
+        "insert into public.add_ons (id, name, group_name, price_cents, is_from_price, payment_timing) values ($1,$2,$3,$4,$5,$6)",
+        [id, data.name, data.groupName, data.priceCents, data.isFromPrice, data.paymentTiming]
+      )
+      for (const categoryId of data.categoryIds) {
+        await client.query("insert into public.category_add_ons (category_id, add_on_id) values ($1,$2)", [categoryId, id])
+      }
+    })
+    await recordAudit(session, { action: "catalogue.create", entityType: "add_on", entityId: id, summary: `Created add-on ${data.name}.` })
+    ok(res, { id }, 201)
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminCatalogueRouter.post("/packages", async (req, res, next) => {
+  try {
+    const session = await requireCapability(req, "catalogue.manage")
+    const data = parseInput(
+      z.object({
+        name: z.string().trim().min(2).max(80),
+        familyName: z.string().trim().min(2).max(80),
+        visits: z.union([z.literal(5), z.literal(10)]),
+        validityMonths: z.number().int().min(1).max(36),
+        priceCents: z.number().int().nonnegative(),
+        dogCount: z.union([z.literal(1), z.literal(2)]),
+        includesTransport: z.boolean(),
+        includesAdventure: z.boolean(),
+        dayType: z.enum(["full", "half", "adventure_only"]),
+        categoryIds: z.array(z.string()).default([]),
+        packageCategoryId: z.string().nullable().optional(),
+      }),
+      req.body
+    )
+    const id = slugId("pkg", data.name)
+    await withTransaction(async (client) => {
+      await client.query(
+        `insert into public.package_products (
+           id, name, family_name, visits, validity_months, price_cents, dog_count, includes_transport, includes_adventure, day_type, package_category_id
+         ) values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+        [id, data.name, data.familyName, data.visits, data.validityMonths, data.priceCents, data.dogCount, data.includesTransport, data.includesAdventure, data.dayType, data.packageCategoryId ?? null]
+      )
+      for (const categoryId of data.categoryIds) {
+        await client.query("insert into public.package_product_categories (product_id, category_id) values ($1,$2)", [id, categoryId])
+      }
+    })
+    await recordAudit(session, { action: "catalogue.create", entityType: "package", entityId: id, summary: `Created package ${data.name}.` })
+    ok(res, { id }, 201)
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminCatalogueRouter.post("/memberships", async (req, res, next) => {
+  try {
+    const session = await requireCapability(req, "catalogue.manage")
+    const data = parseInput(
+      z.object({
+        name: z.string().trim().min(2).max(80),
+        planType: z.string().trim().min(2).max(40),
+        visitsPerWeek: z.number().int().min(1).max(7),
+        weeklyPriceCents: z.number().int().nonnegative(),
+        setupFeeCents: z.number().int().nonnegative(),
+      }),
+      req.body
+    )
+    const id = slugId("plan", data.name)
+    await query(
+      "insert into public.membership_plans (id, plan_type, name, visits_per_week, weekly_price_cents, setup_fee_cents) values ($1,$2,$3,$4,$5,$6)",
+      [id, data.planType, data.name, data.visitsPerWeek, data.weeklyPriceCents, data.setupFeeCents]
+    )
+    await recordAudit(session, { action: "catalogue.create", entityType: "membership_plan", entityId: id, summary: `Created membership plan ${data.name}.` })
+    ok(res, { id }, 201)
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminCatalogueRouter.post("/gift-card-products", async (req, res, next) => {
+  try {
+    const session = await requireCapability(req, "catalogue.manage")
+    const data = parseInput(z.object({ amountCents: z.number().int().positive() }), req.body)
+    const id = `gift-${data.amountCents}`
+    await query("insert into public.gift_card_products (id, amount_cents) values ($1,$2)", [id, data.amountCents])
+    await recordAudit(session, { action: "catalogue.create", entityType: "gift_card_product", entityId: id, summary: "Created a gift card denomination." })
+    ok(res, { id }, 201)
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminCatalogueRouter.post("/transport-zones", async (req, res, next) => {
+  try {
+    const session = await requireCapability(req, "catalogue.manage")
+    const data = parseInput(
+      z.object({
+        hubSiteId: z.string().min(1),
+        name: z.string().trim().min(2).max(80),
+        suburbs: z.array(z.string()).min(1),
+        pickupWindow: z.string().trim().min(3).max(40).optional(),
+        dropoffWindow: z.string().trim().min(3).max(40).optional(),
+      }),
+      req.body
+    )
+    const id = slugId("zone", data.name)
+    await query(
+      "insert into public.transport_zones (id, hub_site_id, name, pickup_window, dropoff_window) values ($1,$2,$3,$4,$5)",
+      [id, data.hubSiteId, data.name, data.pickupWindow ?? null, data.dropoffWindow ?? null]
+    )
+    for (const suburb of [...new Set(data.suburbs)]) {
+      await query("insert into public.transport_zone_suburbs (zone_id, suburb) values ($1,$2)", [id, suburb])
+    }
+    await recordAudit(session, { action: "catalogue.create", entityType: "transport_zone", entityId: id, summary: `Created transport zone ${data.name}.` })
+    ok(res, { id }, 201)
+  } catch (error) {
+    next(error)
+  }
+})
+
+adminCatalogueRouter.post("/catalogue/restore", async (req, res, next) => {
+  try {
+    const session = await requireCapability(req, "catalogue.manage")
+    const { seedCatalogue } = await import("../../../supabase/seed/catalogue.js")
+    await seedCatalogue()
+    await recordAudit(session, { action: "catalogue.restore", entityType: "catalogue", entityId: "seed", summary: "Restored the seeded catalogue." })
+    ok(res, { restored: true })
   } catch (error) {
     next(error)
   }

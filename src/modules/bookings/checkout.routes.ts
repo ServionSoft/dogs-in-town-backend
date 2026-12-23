@@ -5,6 +5,7 @@ import { requireAuth } from "../../middleware/auth.js"
 import { ok } from "../../shared/http.js"
 import { effectiveClientId, requireSession } from "../auth/session.js"
 import { getCategory, listAddOns, listIntakeQuestions } from "../catalogue/catalogue.service.js"
+import { listRedemptionOptions, priceCheckout } from "../commerce/checkout-pricing.js"
 import { walletBalance } from "../people/mappers.js"
 
 export const checkoutRouter = Router()
@@ -34,8 +35,9 @@ checkoutRouter.post("/details", async (req, res, next) => {
     const questions = (await listIntakeQuestions()).filter(
       (question) => question.serviceLine === category.serviceLine && !question.hidden
     )
+    const clientId = effectiveClientId(requireSession(req))
     const dogs = draft.dogIds?.length
-      ? (await query("select * from public.dogs where id = any($1)", [draft.dogIds])).rows
+      ? (await query("select * from public.dogs where id = any($1) and client_id = $2 and deleted_at is null", [draft.dogIds, clientId])).rows
       : []
     const sections = []
     const shared = questions.filter((question) => question.perBooking)
@@ -82,12 +84,22 @@ checkoutRouter.post("/options", async (req, res, next) => {
     const clientId = effectiveClientId(requireSession(req))
     const draft = req.body?.draft ?? req.body
     const { category } = await getCategory({ id: draft.categoryId }, true)
+    const cards = await query(
+      "select id, brand, last4, exp_month, exp_year from public.payment_methods where client_id = $1 and deleted_at is null order by is_default desc, created_at desc",
+      [clientId]
+    )
     ok(res, {
       flow: category.flow,
       cardRequiredForBalance: category.paymentMode === "deposit",
-      redemptions: [],
+      redemptions: await listRedemptionOptions(clientId, category.id),
       walletBalanceCents: Math.max(0, await walletBalance(clientId)),
-      savedCards: [],
+      savedCards: cards.rows.map((row) => ({
+        id: row.id,
+        brand: row.brand,
+        last4: row.last4,
+        expMonth: row.exp_month,
+        expYear: row.exp_year,
+      })),
     })
   } catch (error) {
     next(error)
@@ -96,20 +108,20 @@ checkoutRouter.post("/options", async (req, res, next) => {
 
 checkoutRouter.post("/preview", async (req, res, next) => {
   try {
+    const clientId = effectiveClientId(requireSession(req))
     const draft = req.body?.draft ?? req.body
-    const { category } = await getCategory({ id: draft.categoryId }, true)
-    const variant = category.variants.find((item) => item.id === draft.variantId) ?? category.variants[0]
-    const dates = Math.max(1, draft.slots?.length ?? 1)
-    const dogs = Math.max(1, draft.dogIds?.length ?? 1)
-    const service = (category.serviceLine === "boarding" ? variant.priceCents * Math.max(1, draft.nights ?? 1) : variant.priceCents) * dates
-    const deposit = category.paymentMode === "deposit" && category.depositCents ? category.depositCents * dogs * dates : null
+    const priced = await priceCheckout(clientId, draft, req.body?.choice ?? req.body)
+    if (!priced) {
+      ok(res, null)
+      return
+    }
     ok(res, {
-      lines: [{ label: variant.name, detail: null, cents: service, timing: deposit ? "in_store" : "now" }],
-      discountCents: 0,
-      walletAppliedCents: 0,
-      fullPriceCents: service,
-      dueNowCents: deposit ?? service,
-      dueInStoreCents: deposit ? Math.max(0, service - deposit) : 0,
+      lines: priced.lines,
+      discountCents: priced.discountCents,
+      walletAppliedCents: priced.walletAppliedCents,
+      fullPriceCents: priced.fullPriceCents,
+      dueNowCents: priced.dueNowCents,
+      dueInStoreCents: priced.dueInStoreCents,
     })
   } catch (error) {
     next(error)

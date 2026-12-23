@@ -154,10 +154,10 @@ export async function overviewReport(window: ReportWindow) {
       { label: "Returning", current: current.returningDogs, previous: previous?.returningDogs ?? null },
     ],
     leadTimeDays: median(
-      currentRows.map((row) => daysBetween(dateOf(row.created_at), dateOf(row.start_at)))
+      currentRows.map((row) => Math.max(0, daysBetween(dateOf(row.created_at), dateOf(row.start_at))))
     ),
     previousLeadTimeDays: window.compare
-      ? median(previousRows.map((row) => daysBetween(dateOf(row.created_at), dateOf(row.start_at))))
+      ? median(previousRows.map((row) => Math.max(0, daysBetween(dateOf(row.created_at), dateOf(row.start_at)))))
       : null,
     addOns: currentAddOns.map((row) => ({
       name: row.name,

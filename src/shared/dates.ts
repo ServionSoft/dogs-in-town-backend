@@ -25,3 +25,8 @@ export function addDays(date: string, days: number) {
 export function addMinutes(iso: string, minutes: number) {
   return new Date(new Date(iso).getTime() + minutes * 60_000).toISOString()
 }
+
+export function sydneyWeekday(now = new Date()) {
+  const label = new Intl.DateTimeFormat("en-AU", { timeZone: "Australia/Sydney", weekday: "short" }).format(now)
+  return ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(label)
+}

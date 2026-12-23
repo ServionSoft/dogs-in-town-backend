@@ -1,10 +1,11 @@
 import type { NextFunction, Request, Response } from "express"
 
 import { query } from "../database/pool.js"
+import { ACCESS_COOKIE, allowedOrigins, readCookie } from "../modules/auth/cookies.js"
 import { userFromAccessToken } from "../modules/auth/supabase-auth.js"
 import type { Role } from "../modules/auth/permissions.js"
 import type { Session } from "../modules/auth/session.js"
-import { unauthorized } from "../shared/errors.js"
+import { forbidden, unauthorized } from "../shared/errors.js"
 
 async function sessionForAuthUser(authUserId: string, email: string, impersonatingClientId: string | null): Promise<Session | null> {
   const staff = await query<{
@@ -16,7 +17,7 @@ async function sessionForAuthUser(authUserId: string, email: string, impersonati
 
   if (staff.rowCount) {
     const user = staff.rows[0]
-    if (!user.active) unauthorized("This account has been disabled.")
+    if (!user.active) return null
     const sites = await query<{ site_id: string }>(
       user.role === "admin"
         ? "select id as site_id from public.sites where deleted_at is null order by name"
@@ -33,6 +34,8 @@ async function sessionForAuthUser(authUserId: string, email: string, impersonati
       activeSiteId: siteIds[0] ?? null,
       impersonatingClientId,
       email,
+      emailVerified: true,
+      active: user.active,
     }
   }
 
@@ -41,11 +44,14 @@ async function sessionForAuthUser(authUserId: string, email: string, impersonati
     first_name: string
     last_name: string
     home_site_id: string
-  }>("select id, first_name, last_name, home_site_id from public.clients where auth_user_id = $1 and deleted_at is null", [
+    active: boolean
+    email_verified_at: Date | null
+  }>("select id, first_name, last_name, home_site_id, active, email_verified_at from public.clients where auth_user_id = $1 and deleted_at is null", [
     authUserId,
   ])
   if (!client.rowCount) return null
   const row = client.rows[0]
+  if (!row.active) return null
   return {
     userId: row.id,
     authUserId,
@@ -55,14 +61,22 @@ async function sessionForAuthUser(authUserId: string, email: string, impersonati
     activeSiteId: row.home_site_id,
     impersonatingClientId: null,
     email,
+    emailVerified: Boolean(row.email_verified_at),
+    active: row.active,
   }
 }
 
 export async function optionalAuth(req: Request, _res: Response, next: NextFunction) {
   try {
     const header = req.header("authorization")
-    const token = header?.startsWith("Bearer ") ? header.slice(7) : null
+    const bearer = header?.startsWith("Bearer ") ? header.slice(7) : null
+    const cookieToken = readCookie(req.header("cookie"), ACCESS_COOKIE)
+    const token = bearer ?? cookieToken
     if (!token) return next()
+    if (!bearer && cookieToken && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
+      const origin = req.header("origin")
+      if (origin && !allowedOrigins().includes(origin)) forbidden()
+    }
     const user = await userFromAccessToken(token)
     if (!user) return next()
     const impersonation = req.header("x-impersonate-client-id")

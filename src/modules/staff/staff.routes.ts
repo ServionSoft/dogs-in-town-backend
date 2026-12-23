@@ -9,8 +9,13 @@ import { ok } from "../../shared/http.js"
 import { parseInput } from "../../shared/validate.js"
 import { recordAudit } from "../audit/audit.js"
 import { assertSiteAccess, requireCapability, requireSession } from "../auth/session.js"
-import { bookingDetail, toSummary } from "../bookings/bookings.service.js"
-import { listAddOns } from "../catalogue/catalogue.service.js"
+import { bookingDetail, toSummaries, toSummary } from "../bookings/bookings.service.js"
+import { cancelBookingAndRestore } from "../bookings/cancel-booking.js"
+import { weightBandLabel } from "../catalogue/weight-band.js"
+import { listAddOns, listSites } from "../catalogue/catalogue.service.js"
+import { defaultCard } from "../people/cards.js"
+import { acuityConfigured, acuityCreateAppointment } from "../integrations/acuity.js"
+import { notifyBookingEvent } from "../mail/booking-mail.js"
 import { signedOrNull } from "../people/mappers.js"
 
 const NEXT: Record<string, string> = {
@@ -20,23 +25,32 @@ const NEXT: Record<string, string> = {
 }
 
 async function extraOptionsFor(bookingId: string, categoryId: string, serviceLine: string, dogWeightKg: number | null) {
-  const addOns = await listAddOns()
-  const categoryAddOns = await query<{ add_on_id: string }>("select add_on_id from public.category_add_ons where category_id = $1", [categoryId])
+  const [addOns, categoryAddOns, extras, booked, standardBand] = await Promise.all([
+    listAddOns(),
+    query<{ add_on_id: string }>("select add_on_id from public.category_add_ons where category_id = $1", [categoryId]),
+    query<{ label: string }>("select label from public.booking_extras where booking_id = $1", [bookingId]),
+    query<{ name: string }>("select name from public.booking_add_ons where booking_id = $1", [bookingId]),
+    serviceLine === "grooming"
+      ? query<{ max_kg: string | null }>("select max_kg from public.service_weight_bands where category_id = $1 and id = 'std'", [categoryId])
+      : Promise.resolve({ rows: [] as Array<{ max_kg: string | null }> }),
+  ])
   const allowed = new Set(categoryAddOns.rows.map((row) => row.add_on_id))
-  const extras = await query<{ label: string }>("select label from public.booking_extras where booking_id = $1", [bookingId])
-  const booked = await query<{ name: string }>("select name from public.booking_add_ons where booking_id = $1", [bookingId])
   const taken = new Set([...extras.rows.map((row) => row.label), ...booked.rows.map((row) => row.name)])
   const options = addOns
     .filter((addOn) => addOn.paymentTiming === "in_store" && allowed.has(addOn.id))
     .map((addOn) => ({ id: addOn.id, label: addOn.name, priceCents: addOn.priceCents, fromPrice: addOn.isFromPrice }))
-  if (dogWeightKg !== null && serviceLine === "grooming") {
-    options.push(
-      dogWeightKg > 20
-        ? { id: "flea-large", label: "Flea procedure (Large)", priceCents: 3000, fromPrice: false }
-        : { id: "flea-standard", label: "Flea procedure (XS–Standard)", priceCents: 2000, fromPrice: false }
-    )
-  }
-  return options.filter((option) => !taken.has(option.label))
+  const standardMaxKg = standardBand.rows[0]?.max_kg != null ? Number(standardBand.rows[0].max_kg) : null
+  const fleaId =
+    dogWeightKg !== null && serviceLine === "grooming" && standardMaxKg !== null
+      ? dogWeightKg > standardMaxKg
+        ? "flea-large"
+        : "flea-standard"
+      : null
+  return options.filter((option) => {
+    if (taken.has(option.label)) return false
+    if (option.id === "flea-large" || option.id === "flea-standard") return option.id === fleaId
+    return true
+  })
 }
 
 const TRIP_NEXT: Record<string, string[]> = {
@@ -59,11 +73,19 @@ staffRouter.get("/today", async (req, res, next) => {
     const date = parseInput(z.object({ date: z.string() }), { date: req.query.date }).date
     const site = await query("select name from public.sites where id = $1", [siteId])
     const capacity = await query("select day_capacity from public.site_capacity where site_id = $1", [siteId])
-    const bookings = await query("select * from public.bookings where site_id = $1", [siteId])
-    const summaries = await Promise.all(bookings.rows.map(toSummary))
+    const bookings = await query(
+      `select * from public.bookings
+       where site_id = $1
+         and (
+           (start_at at time zone 'Australia/Sydney')::date = $2::date
+           or (end_at at time zone 'Australia/Sydney')::date = $2::date
+         )`,
+      [siteId, date]
+    )
+    const summaries = await toSummaries(bookings.rows)
     const onDay = (item: (typeof summaries)[number]) => toSydneyDate(item.startAt) === date || toSydneyDate(item.endAt) === date
     const booked = summaries.filter((item) => !["cancelled", "no_show", "completed"].includes(item.status) && onDay(item)).length
-    const total = capacity.rows[0]?.day_capacity ?? 24
+    const total = capacity.rows[0]?.day_capacity ?? 0
     ok(res, {
       date,
       siteName: site.rows[0]?.name ?? "Site",
@@ -72,12 +94,13 @@ staffRouter.get("/today", async (req, res, next) => {
         booked,
         remaining: Math.max(0, total - booked),
         onSite: summaries.filter((item) => item.status === "checked_in" && onDay(item)).length,
-        status: booked >= total ? "full" : booked / total >= 0.85 ? "nearly_full" : "available",
+        status: total <= 0 ? "unknown" : booked >= total ? "full" : booked / total >= 0.85 ? "nearly_full" : "available",
       },
       arrivals: summaries.filter((item) => item.status === "confirmed" && toSydneyDate(item.startAt) === date),
       onSite: summaries.filter((item) => item.status === "checked_in" && onDay(item)),
       departures: summaries.filter((item) => item.status === "ready_for_pickup" && onDay(item)),
       requests: summaries.filter((item) => item.status === "requested" && toSydneyDate(item.startAt) === date),
+      unpaid: summaries.filter((item) => item.status !== "cancelled" && item.outstandingCents > 0 && onDay(item)),
     })
   } catch (error) {
     next(error)
@@ -87,22 +110,28 @@ staffRouter.get("/today", async (req, res, next) => {
 staffRouter.get("/requests", async (req, res, next) => {
   try {
     const session = await requireCapability(req, "bookings.view")
-    const sites = session.role === "admin" ? null : session.siteIds
-    const rows = await query("select * from public.bookings where status = 'requested' and ($1::text[] is null or site_id = any($1)) order by start_at", [sites])
+    if (!session.activeSiteId) forbidden()
+    assertSiteAccess(session, session.activeSiteId)
+    const rows = await query("select * from public.bookings where status = 'requested' and site_id = $1 order by start_at", [session.activeSiteId])
+    const summaries = await toSummaries(rows.rows)
+    const dogIds = [...new Set(rows.rows.map((row) => row.dog_id).filter(Boolean))]
+    const dogs = dogIds.length
+      ? await query<{ id: string; weight_kg: string | number }>("select id, weight_kg from public.dogs where id = any($1::uuid[])", [dogIds])
+      : { rows: [] }
+    const weightByDog = new Map(dogs.rows.map((dog) => [dog.id, Number(dog.weight_kg)]))
     ok(
       res,
       await Promise.all(
-        rows.rows.map(async (row) => {
-          const summary = await toSummary(row)
-          const dog = row.dog_id
-            ? await query<{ weight_kg: string | number }>("select weight_kg from public.dogs where id = $1", [row.dog_id])
-            : { rows: [] }
+        summaries.map(async (summary, index) => {
+          const row = rows.rows[index]
+          const weightKg = row.dog_id ? weightByDog.get(row.dog_id) : undefined
           const answers = Object.entries((row.form_answers ?? {}) as Record<string, string>)
             .filter(([, value]) => String(value).trim() !== "")
             .map(([label, value]) => ({ label, value: String(value) }))
           return {
             ...summary,
-            weightLabel: dog.rows[0] ? `${Number(dog.rows[0].weight_kg)} kg` : null,
+            weightLabel:
+              weightKg === undefined ? null : ((await weightBandLabel(row.category_id, weightKg)) ?? `${weightKg} kg`),
             answers,
           }
         })
@@ -120,9 +149,48 @@ staffRouter.post("/bookings/:id/confirm", async (req, res, next) => {
     if (!booking.rowCount) notFound("Booking")
     assertSiteAccess(session, booking.rows[0].site_id)
     if (booking.rows[0].status !== "requested") throw new AppError(409, "INVALID_STATUS", "Only requests can be confirmed.")
-    await query("update public.bookings set status = 'confirmed', updated_at = now() where id = $1", [req.params.id])
+    if (!acuityConfigured()) {
+      throw new AppError(409, "INTEGRATION_PENDING", "This request cannot be confirmed until Acuity creates the appointment.")
+    }
+    const site = (await listSites()).find((item) => item.id === booking.rows[0].site_id)
+    const variant = await query<{ acuity_appointment_type_id: string | null }>(
+      "select acuity_appointment_type_id from public.service_variants where id = $1",
+      [booking.rows[0].variant_id]
+    )
+    const client = await query<{ first_name: string; last_name: string; email: string; phone: string }>(
+      "select first_name, last_name, email, phone from public.clients where id = $1",
+      [booking.rows[0].client_id]
+    )
+    if (!site?.acuityCalendarId || !variant.rows[0]?.acuity_appointment_type_id) {
+      throw new AppError(409, "ACUITY_UNMAPPED", "This booking is not mapped to an Acuity calendar.")
+    }
+    const appointment = await acuityCreateAppointment({
+      appointmentTypeId: variant.rows[0].acuity_appointment_type_id,
+      calendarId: site.acuityCalendarId,
+      datetime: new Date(booking.rows[0].start_at).toISOString(),
+      firstName: client.rows[0].first_name,
+      lastName: client.rows[0].last_name,
+      email: client.rows[0].email,
+      phone: client.rows[0].phone,
+    })
+    await query(
+      "update public.bookings set status = 'confirmed', acuity_appointment_id = $2, availability_status = 'confirmed', updated_at = now() where id = $1",
+      [req.params.id, String(appointment.id)]
+    )
     await recordAudit(session, { action: "booking.confirm", entityType: "booking", entityId: req.params.id, summary: `Confirmed ${booking.rows[0].reference}.`, siteId: booking.rows[0].site_id })
-    ok(res, { id: req.params.id, status: "confirmed" })
+    const notified = await notifyBookingEvent({
+      clientId: booking.rows[0].client_id,
+      email: client.rows[0].email,
+      type: "booking.confirmed",
+      reference: booking.rows[0].reference,
+      href: `/account/bookings/${req.params.id}`,
+    })
+    ok(res, {
+      id: req.params.id,
+      status: "confirmed",
+      notified: Boolean(notified && !("duplicate" in notified && notified.duplicate) && notified.notificationId),
+      emailStatus: notified && "emailStatus" in notified ? notified.emailStatus : notified?.duplicate ? "duplicate" : "skipped",
+    })
   } catch (error) {
     next(error)
   }
@@ -134,8 +202,38 @@ staffRouter.post("/bookings/:id/decline", async (req, res, next) => {
     const booking = await query("select * from public.bookings where id = $1", [req.params.id])
     if (!booking.rowCount) notFound("Booking")
     assertSiteAccess(session, booking.rows[0].site_id)
-    await query("update public.bookings set status = 'cancelled', updated_at = now() where id = $1", [req.params.id])
-    ok(res, { id: req.params.id, status: "cancelled" })
+    if (booking.rows[0].status !== "requested") throw new AppError(409, "INVALID_STATUS", "Only requests can be declined.")
+    await cancelBookingAndRestore(booking.rows[0])
+    await recordAudit(session, {
+      action: "booking.decline",
+      entityType: "booking",
+      entityId: String(req.params.id),
+      summary: `Declined ${booking.rows[0].reference}.`,
+      siteId: booking.rows[0].site_id,
+    })
+    const owner = await query<{ email: string }>("select email from public.clients where id = $1", [booking.rows[0].client_id])
+    let notified = null
+    if (owner.rowCount) {
+      notified = await notifyBookingEvent({
+        clientId: booking.rows[0].client_id,
+        email: owner.rows[0].email,
+        type: "booking.cancelled",
+        reference: booking.rows[0].reference,
+        href: `/account/bookings/${req.params.id}`,
+      })
+    }
+    const walletRestored = await query<{ amount: string }>(
+      "select coalesce(sum(amount_cents),0)::text as amount from public.payments where booking_id = $1 and channel = 'wallet' and status = 'succeeded'",
+      [req.params.id]
+    )
+    ok(res, {
+      id: req.params.id,
+      status: "cancelled",
+      walletRestoredCents: Number(walletRestored.rows[0].amount),
+      depositKept: false,
+      notified: Boolean(notified && notified.notificationId),
+      emailStatus: notified && "emailStatus" in notified ? notified.emailStatus : "skipped",
+    })
   } catch (error) {
     next(error)
   }
@@ -193,6 +291,8 @@ staffRouter.get("/bookings/:id", async (req, res, next) => {
     const detail = await bookingDetail(req.params.id)
     if (!detail) notFound("Booking")
     assertSiteAccess(session, detail.booking.siteId)
+    const card = await defaultCard(detail.booking.clientId)
+    const weightBand = detail.dog ? await weightBandLabel(detail.booking.categoryId, detail.dog.weightKg) : null
     ok(res, {
       id: detail.booking.id,
       reference: detail.booking.reference,
@@ -208,7 +308,7 @@ staffRouter.get("/bookings/:id", async (req, res, next) => {
             name: detail.dog.name,
             breed: detail.dog.breed,
             weightKg: detail.dog.weightKg,
-            weightBand: null,
+            weightBand,
             photoUrl: detail.dog.photoUrl,
             haircutNotes: detail.dog.haircutNotes,
             flags: detail.dog.flags,
@@ -216,12 +316,28 @@ staffRouter.get("/bookings/:id", async (req, res, next) => {
         : null,
       attendeesLabel: detail.dog ? null : `${detail.booking.attendees} people`,
       answers: Object.entries(detail.booking.formAnswers).map(([label, value]) => ({ label, value })),
-      lines: [{ label: detail.variant.name, cents: detail.booking.priceCents }],
+      lines: [
+        { label: detail.variant.name, cents: detail.booking.priceCents },
+        ...detail.booking.addOns.map((addOn) => ({ label: addOn.name, cents: addOn.priceCents })),
+        ...detail.booking.extras.map((extra) => ({ label: extra.label, cents: extra.priceCents })),
+        ...(detail.booking.discountCents ? [{ label: "Discount", cents: -detail.booking.discountCents }] : []),
+      ],
       payments: detail.payments,
       paidCents: detail.summary.paidCents,
       outstandingCents: detail.summary.outstandingCents,
-      card: null,
-      savedCards: [],
+      card: card ? { brand: card.brand, last4: card.last4 } : null,
+      savedCards: (
+        await query(
+          "select id, brand, last4, exp_month, exp_year from public.payment_methods where client_id = $1 and deleted_at is null order by is_default desc",
+          [detail.booking.clientId]
+        )
+      ).rows.map((row) => ({
+        id: row.id,
+        brand: row.brand,
+        last4: row.last4,
+        expMonth: row.exp_month,
+        expYear: row.exp_year,
+      })),
       extraOptions: await extraOptionsFor(detail.booking.id, detail.booking.categoryId, detail.category.serviceLine, detail.dog?.weightKg ?? null),
       nextStatus: NEXT[detail.booking.status] ?? null,
       extraChargeFlagged: detail.booking.extraChargeFlagged,
@@ -241,13 +357,29 @@ staffRouter.get("/grooming", async (req, res, next) => {
     const rows = await query(
       `select b.*, c.name as category_name from public.bookings b
        join public.service_categories c on c.id = b.category_id
-       where b.site_id = $1 and c.service_line = 'grooming' and b.status <> 'cancelled'`,
-      [session.activeSiteId]
+       where b.site_id = $1 and c.service_line = 'grooming' and b.status <> 'cancelled'
+         and ($2::date is null or (b.start_at at time zone 'Australia/Sydney')::date = $2::date)`,
+      [session.activeSiteId, /^\d{4}-\d{2}-\d{2}$/.test(date) ? date : null]
     )
-    const summaries = await Promise.all(rows.rows.filter((row) => toSydneyDate(row.start_at) === date).map(async (row) => ({
-      ...(await toSummary(row)),
-      categoryName: row.category_name,
-    })))
+    const dayRows = rows.rows.filter((row) => toSydneyDate(row.start_at) === date)
+    const mapped = await toSummaries(dayRows)
+    const dogIds = [...new Set(dayRows.map((row) => row.dog_id).filter(Boolean))]
+    const dogs = dogIds.length
+      ? await query<{ id: string; weight_kg: string }>("select id, weight_kg from public.dogs where id = any($1::uuid[])", [dogIds])
+      : { rows: [] }
+    const weightByDog = new Map(dogs.rows.map((dog) => [dog.id, Number(dog.weight_kg)]))
+    const summaries = await Promise.all(
+      mapped.map(async (summary, index) => {
+        const row = dayRows[index]
+        const weightKg = row.dog_id ? (weightByDog.get(row.dog_id) ?? null) : null
+        const band = await weightBandLabel(row.category_id, weightKg)
+        return {
+          ...summary,
+          categoryName: row.category_name,
+          weightLabel: band ?? (weightKg !== null ? `${weightKg} kg` : null),
+        }
+      })
+    )
     const groups = [...new Set(summaries.map((row) => row.categoryName))].map((categoryName) => ({
       categoryName,
       rows: summaries.filter((row) => row.categoryName === categoryName).map((row) => ({
@@ -259,7 +391,7 @@ staffRouter.get("/grooming", async (req, res, next) => {
         categoryId: row.categoryId,
         categoryName: row.categoryName,
         status: row.status,
-        weightLabel: null,
+        weightLabel: row.weightLabel,
       })),
     }))
     ok(res, { date, groups })
@@ -274,6 +406,20 @@ staffRouter.get("/grooming/:id", async (req, res, next) => {
     const detail = await bookingDetail(req.params.id)
     if (!detail) notFound("Grooming job")
     assertSiteAccess(session, detail.booking.siteId)
+    const [weightBand, extraOptions, previousRows] = await Promise.all([
+      detail.dog ? weightBandLabel(detail.booking.categoryId, detail.dog.weightKg) : Promise.resolve(null),
+      extraOptionsFor(detail.booking.id, detail.booking.categoryId, detail.category.serviceLine, detail.dog?.weightKg ?? null),
+      detail.dog
+        ? query<{ id: string; start_at: Date; groom_notes: string | null; haircut_photo_path: string | null; category_name: string }>(
+            `select b.id, b.start_at, b.groom_notes, b.haircut_photo_path, c.name as category_name
+             from public.bookings b
+             join public.service_categories c on c.id = b.category_id
+             where b.dog_id = $1 and b.id <> $2 and c.service_line = 'grooming' and b.start_at < $3
+             order by b.start_at desc limit 5`,
+            [detail.dog.id, detail.booking.id, detail.booking.startAt]
+          )
+        : Promise.resolve({ rows: [] }),
+    ])
     ok(res, {
       id: detail.booking.id,
       reference: detail.booking.reference,
@@ -291,33 +437,22 @@ staffRouter.get("/grooming/:id", async (req, res, next) => {
             name: detail.dog.name,
             breed: detail.dog.breed,
             weightKg: detail.dog.weightKg,
-            weightBand: null,
+            weightBand,
             photoUrl: detail.dog.photoUrl,
             haircutNotes: detail.dog.haircutNotes,
             flags: detail.dog.flags,
           }
         : null,
-      previousCuts: detail.dog
-        ? await Promise.all(
-            (
-              await query(
-                `select b.id, b.start_at, b.groom_notes, b.haircut_photo_path, c.name as category_name
-                 from public.bookings b
-                 join public.service_categories c on c.id = b.category_id
-                 where b.dog_id = $1 and b.id <> $2 and c.service_line = 'grooming' and b.start_at < $3
-                 order by b.start_at desc limit 5`,
-                [detail.dog.id, detail.booking.id, detail.booking.startAt]
-              )
-            ).rows.map(async (row) => ({
-              id: row.id,
-              startAt: new Date(row.start_at).toISOString(),
-              categoryName: row.category_name,
-              notes: row.groom_notes,
-              photoUrl: await signedOrNull("groom-photos", row.haircut_photo_path),
-            }))
-          )
-        : [],
-      extraOptions: await extraOptionsFor(detail.booking.id, detail.booking.categoryId, detail.category.serviceLine, detail.dog?.weightKg ?? null),
+      previousCuts: await Promise.all(
+        previousRows.rows.map(async (row) => ({
+          id: row.id,
+          startAt: new Date(row.start_at).toISOString(),
+          categoryName: row.category_name,
+          notes: row.groom_notes,
+          photoUrl: await signedOrNull("groom-photos", row.haircut_photo_path),
+        }))
+      ),
+      extraOptions,
       canMarkReady: detail.booking.status === "confirmed" || detail.booking.status === "checked_in",
     })
   } catch (error) {
@@ -327,7 +462,10 @@ staffRouter.get("/grooming/:id", async (req, res, next) => {
 
 staffRouter.post("/grooming/:id/notes", async (req, res, next) => {
   try {
-    await requireCapability(req, "grooming.view")
+    const session = await requireCapability(req, "grooming.view")
+    const booking = await query("select site_id from public.bookings where id = $1", [req.params.id])
+    if (!booking.rowCount) notFound("Grooming job")
+    assertSiteAccess(session, booking.rows[0].site_id)
     const data = parseInput(z.object({ notes: z.string().max(2000) }), req.body)
     await query("update public.bookings set groom_notes = $2, updated_at = now() where id = $1", [req.params.id, data.notes])
     ok(res, { id: req.params.id })
@@ -338,7 +476,10 @@ staffRouter.post("/grooming/:id/notes", async (req, res, next) => {
 
 staffRouter.delete("/grooming/:id/photo", async (req, res, next) => {
   try {
-    await requireCapability(req, "grooming.view")
+    const session = await requireCapability(req, "grooming.view")
+    const booking = await query("select site_id from public.bookings where id = $1", [req.params.id])
+    if (!booking.rowCount) notFound("Grooming job")
+    assertSiteAccess(session, booking.rows[0].site_id)
     await query("update public.bookings set haircut_photo_path = null, haircut_photo_name = null, updated_at = now() where id = $1", [req.params.id])
     ok(res, { id: req.params.id })
   } catch (error) {
@@ -348,9 +489,10 @@ staffRouter.delete("/grooming/:id/photo", async (req, res, next) => {
 
 staffRouter.post("/grooming/:id/ready", async (req, res, next) => {
   try {
-    await requireCapability(req, "grooming.view")
-    const booking = await query("select status from public.bookings where id = $1", [req.params.id])
+    const session = await requireCapability(req, "grooming.view")
+    const booking = await query("select status, site_id from public.bookings where id = $1", [req.params.id])
     if (!booking.rowCount) notFound("Grooming job")
+    assertSiteAccess(session, booking.rows[0].site_id)
     if (!["confirmed", "checked_in"].includes(booking.rows[0].status)) {
       throw new AppError(422, "VALIDATION_ERROR", "This groom can't be marked ready.")
     }
@@ -363,7 +505,10 @@ staffRouter.post("/grooming/:id/ready", async (req, res, next) => {
 
 staffRouter.post("/grooming/:id/flag", async (req, res, next) => {
   try {
-    await requireCapability(req, "grooming.view")
+    const session = await requireCapability(req, "grooming.view")
+    const booking = await query("select site_id from public.bookings where id = $1", [req.params.id])
+    if (!booking.rowCount) notFound("Grooming job")
+    assertSiteAccess(session, booking.rows[0].site_id)
     const data = parseInput(z.object({ flagged: z.boolean() }), req.body)
     await query("update public.bookings set extra_charge_flagged = $2, updated_at = now() where id = $1", [req.params.id, data.flagged])
     ok(res, { id: req.params.id, extraChargeFlagged: data.flagged })
@@ -377,7 +522,7 @@ staffRouter.get("/transport", async (req, res, next) => {
     const session = await requireCapability(req, "transport.view")
     if (!session.activeSiteId) forbidden()
     const date = String(req.query.date ?? "")
-    const zone = await query("select name from public.transport_zones where hub_site_id = $1", [session.activeSiteId])
+    const zone = await query("select name, pickup_window, dropoff_window from public.transport_zones where hub_site_id = $1", [session.activeSiteId])
     const bookings = await query("select * from public.bookings where site_id = $1 and status not in ('cancelled','no_show')", [session.activeSiteId])
     const stops = async (leg: "pickup" | "dropoff") => {
       const items = []
@@ -395,7 +540,9 @@ staffRouter.get("/transport", async (req, res, next) => {
           dogName: summary.dogName,
           clientName: summary.clientName,
           phone: client.rows[0]?.phone ?? "",
-          address: client.rowCount ? `${client.rows[0].address_line1}, ${client.rows[0].address_suburb} ${client.rows[0].address_postcode}` : "",
+          address: client.rowCount
+            ? [client.rows[0].address_line1, client.rows[0].address_suburb, client.rows[0].address_postcode].filter((part) => String(part ?? "").trim()).join(", ")
+            : "",
           notes: client.rows[0]?.notes?.trim() || "No instructions.",
           leg,
           status: progress.rows[0]?.status ?? "pending_pickup",
@@ -406,6 +553,8 @@ staffRouter.get("/transport", async (req, res, next) => {
     ok(res, {
       date,
       areaName: zone.rows[0]?.name ?? "No Doggy Bus run from this site",
+      pickupWindow: zone.rows[0]?.pickup_window ?? null,
+      dropoffWindow: zone.rows[0]?.dropoff_window ?? null,
       pickup: zone.rowCount ? await stops("pickup") : [],
       dropoff: zone.rowCount ? await stops("dropoff") : [],
     })

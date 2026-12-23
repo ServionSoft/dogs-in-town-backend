@@ -10,6 +10,12 @@ Migrations live in `supabase/migrations` and are applied with `npm run migrate`.
 | `202612210002_rls.sql` | Enable RLS, revoke Data API table grants, add limited own-row select policies |
 | `202612210003_storage.sql` | Private buckets `dog-media`, `dog-documents`, `groom-photos`, `approval-proofs` |
 | `202612210004_app_sessions.sql` | Hashed application sessions for email-code sign-in |
+| `202612230001_production_hardening.sql` | OTP attempts, staff invites, provider events, Stripe customer and checkout columns |
+| `202612230002_booking_redemptions.sql` | Membership redemption on bookings and saved-card uniqueness |
+| `202612230003_jobs_and_booking_safety.sql` | Membership reset tracking, job locks and duplicate active booking protection |
+| `202612230004_auth_notifications.sql` | Client email verification and active flags, notification preferences, inbox and delivery ledger |
+| `202612230005_phase1_internal_gaps.sql` | Transport windows, pause proofs, guest gift tokens, manager report scope, flea add-ons |
+| `202612230006_grooming_add_on_scope.sql` | Remove daycare extras from grooming services and flea fees from nails/ears/teeth |
 
 ## Table groups
 
@@ -21,10 +27,11 @@ Migrations live in `supabase/migrations` and are applied with `npm run migrate`.
 - Operations: `approvals`, `transport_progress`, `front_desk_events`
 - Integrations and audit: `integration_status`, `sync_exceptions`, `xero_mappings`, `audit_logs`, `idempotency_keys`
 - Auth helpers: `auth_challenges`, `login_on_behalf_sessions`, `app_sessions`
+- Notifications: `notification_preferences`, `notifications`, `notification_deliveries`
 
 ## Booking status used in Phase 1
 
-Portal submissions are stored as `requested` with `availability_status = integration_pending`. Payments created with a booking stay `pending` until a later settlement path records a real or back-office result.
+Portal submissions are stored as `requested`. When Acuity is disconnected, `availability_status` is `integration_pending`. Card payments stay `pending` until Stripe confirms them. Wallet credit applied at checkout is recorded as a succeeded internal payment.
 
 ## Seed
 

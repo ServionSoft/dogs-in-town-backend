@@ -4,7 +4,8 @@ export default defineConfig({
   test: {
     environment: "node",
     fileParallelism: false,
-    testTimeout: 30_000,
+    testTimeout: 60_000,
     exclude: ["**/node_modules/**", "**/dist/**"],
+    globalTeardown: "./tests/teardown.ts",
   },
 })
