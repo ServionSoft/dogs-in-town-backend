@@ -1,0 +1,43 @@
+import pg from "pg"
+
+import { env } from "../config/env.js"
+
+function poolConfig(raw: string): pg.PoolConfig {
+  const match = raw.match(/^postgres(?:ql)?:\/\/([^:]+):(.+)@([^:/]+):(\d+)\/([^?]+)/)
+  if (!match) {
+    throw new Error("DATABASE_URL could not be parsed")
+  }
+  return {
+    user: decodeURIComponent(match[1]),
+    password: match[2],
+    host: match[3],
+    port: Number(match[4]),
+    database: match[5],
+    ssl: { rejectUnauthorized: false },
+    max: 10,
+  }
+}
+
+export const pool = new pg.Pool(poolConfig(env.databaseUrl))
+
+export async function query<T extends pg.QueryResultRow = pg.QueryResultRow>(
+  text: string,
+  params: unknown[] = []
+) {
+  return pool.query<T>(text, params)
+}
+
+export async function withTransaction<T>(fn: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+  const client = await pool.connect()
+  try {
+    await client.query("BEGIN")
+    const result = await fn(client)
+    await client.query("COMMIT")
+    return result
+  } catch (error) {
+    await client.query("ROLLBACK")
+    throw error
+  } finally {
+    client.release()
+  }
+}
