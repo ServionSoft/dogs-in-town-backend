@@ -12,12 +12,17 @@ import { recordAudit } from "../audit/audit.js"
 import type { Role } from "./permissions.js"
 import { loadCapabilities, requireCapability, requireSession } from "./session.js"
 import { consumeCode, issueCode } from "./challenges.js"
-import { createAppSession, createAuthUser, refreshSession, revokeAppSessions, setAuthPassword, signInWithPassword, signOut, userFromAccessToken } from "./supabase-auth.js"
+import { createAppSession, createAuthUser, refreshAppSession, refreshSession, revokeAppSessions, setAuthPassword, signInWithPassword, signOut, userFromAccessToken } from "./supabase-auth.js"
 import { subscribeMailchimp } from "../integrations/outbound.js"
 import { accountUpdateTemplate, welcomeVerificationTemplate } from "../mail/templates.js"
 import { notifyClientAccount } from "../notifications/events.js"
 import { notify } from "../notifications/notify.js"
 import { clearAuthCookies, readCookie, REFRESH_COOKIE, setAuthCookies } from "./cookies.js"
+import { issueCsrfToken, readCsrfCookie, setCsrfCookie } from "./csrf.js"
+import { assertLoginAllowed, recordLoginFailure, recordLoginSuccess } from "./lockout.js"
+import { bindPlatformSession, listPlatformSessions, revokeAllPlatformSessions, revokeCurrentSession, revokeOtherSessions, rotatePlatformSession } from "./platform-sessions.js"
+import { staffHasAllSites } from "./session.js"
+import { clientIp } from "../../shared/request-meta.js"
 
 const emailSchema = z.string().trim().toLowerCase().email("Enter a valid email address.")
 const passwordSchema = z.string().min(8, "Use at least 8 characters.").max(128, "Use at most 128 characters.")
@@ -28,7 +33,7 @@ const mobileSchema = z
   .pipe(z.string().regex(/^(?:\+?61|0)4\d{8}$/, "Enter an Australian mobile number."))
 
 async function siteIdsForStaff(role: string, staffId: string) {
-  if (role === "admin") {
+  if (await staffHasAllSites(role)) {
     const sites = await query<{ id: string }>("select id from public.sites where deleted_at is null order by name")
     return sites.rows.map((row) => row.id)
   }
@@ -57,7 +62,7 @@ async function buildAuthPayload(email: string, password: string, activeSiteId?: 
         email,
         emailVerified: true,
         active: true,
-        capabilities: await loadCapabilities(user.role as Exclude<Role, "client">),
+        capabilities: await loadCapabilities(user.role),
       },
       accessToken: tokens.access_token,
       refreshToken: tokens.refresh_token,
@@ -139,6 +144,7 @@ authRouter.post("/register", async (req, res, next) => {
     })
     const payload = await buildAuthPayload(data.email, data.password)
     setAuthCookies(res, payload.accessToken, payload.refreshToken)
+    await bindPlatformSession({ authUserId, accessToken: payload.accessToken, refreshToken: payload.refreshToken, req })
     await recordAudit(
       {
         userId: created.rows[0].id,
@@ -154,22 +160,56 @@ authRouter.post("/register", async (req, res, next) => {
       },
       { action: "auth.register", entityType: "client", entityId: created.rows[0].id, summary: "Customer registered and email verification was requested." }
     )
-    ok(res, { ...payload, emailQueued: issued.accepted }, 201)
+    ok(res, { session: payload.session, emailQueued: issued.accepted }, 201)
   } catch (error) {
     next(error)
   }
 })
 
+authRouter.get("/csrf", (req, res) => {
+  const existing = readCsrfCookie(req.header("cookie"))
+  const token = existing ?? issueCsrfToken()
+  if (!existing) setCsrfCookie(res, token)
+  ok(res, { csrfToken: token })
+})
+
 authRouter.post("/login", async (req, res, next) => {
   try {
     const data = parseInput(z.object({ email: emailSchema, password: z.string().min(1, "Enter your password.") }), req.body)
-    const client = await query("select claimed_at, auth_user_id from public.clients where lower(email) = $1 and deleted_at is null", [data.email])
-    if (client.rowCount && !client.rows[0].auth_user_id) {
-      throw new AppError(409, "ACCOUNT_NOT_CLAIMED", "You're already a Dogs in Town client. Claim your online account to set a password.")
+    const ip = clientIp(req)
+    await assertLoginAllowed(data.email, ip)
+    let payload
+    try {
+      payload = await buildAuthPayload(data.email, data.password)
+    } catch (error) {
+      if (error instanceof AppError && error.status === 401) {
+        await recordLoginFailure(data.email, ip, "invalid_credentials")
+        throw new AppError(401, "INVALID_CREDENTIALS", "Email or password is incorrect.")
+      }
+      throw error
     }
-    const payload = await buildAuthPayload(data.email, data.password)
+    await recordLoginSuccess(data.email, ip)
     setAuthCookies(res, payload.accessToken, payload.refreshToken)
-    ok(res, payload)
+    const user = await userFromAccessToken(payload.accessToken)
+    if (user) await bindPlatformSession({ authUserId: user.id, accessToken: payload.accessToken, refreshToken: payload.refreshToken, req })
+    if (user) {
+      await recordAudit(
+        {
+          userId: payload.session.userId,
+          authUserId: user.id,
+          role: payload.session.role,
+          displayName: payload.session.displayName,
+          siteIds: payload.session.siteIds,
+          activeSiteId: payload.session.activeSiteId,
+          impersonatingClientId: null,
+          email: data.email,
+          emailVerified: payload.session.emailVerified,
+          active: true,
+        },
+        { action: "auth.login", entityType: payload.session.role === "client" ? "client" : "staff", entityId: payload.session.userId, summary: "Signed in with a password." }
+      )
+    }
+    ok(res, { session: payload.session })
   } catch (error) {
     next(error)
   }
@@ -181,15 +221,39 @@ authRouter.post("/refresh", async (req, res, next) => {
       ? req.body.refreshToken
       : readCookie(req.header("cookie"), REFRESH_COOKIE)
     if (!refreshToken) throw new AppError(401, "UNAUTHENTICATED", "Sign in to continue.")
-    const tokens = await refreshSession(refreshToken)
-    const user = await userFromAccessToken(tokens.access_token)
-    if (!user) throw new AppError(401, "UNAUTHENTICATED", "Your session has expired. Sign in again.")
-    const staff = await query<{ active: boolean }>("select active from public.staff_users where auth_user_id = $1 and deleted_at is null", [user.id])
+    const previousAccess = readCookie(req.header("cookie"), "dit.access")
+    let accessToken: string
+    let nextRefresh: string
+    let authUserId: string
+    if (refreshToken.startsWith("app.")) {
+      const rotated = refreshToken.startsWith("app.r.")
+        ? await refreshAppSession(refreshToken)
+        : await refreshAppSessionFromLegacy(refreshToken)
+      accessToken = rotated.accessToken
+      nextRefresh = rotated.refreshToken
+      authUserId = rotated.authUserId
+    } else {
+      const tokens = await refreshSession(refreshToken)
+      const user = await userFromAccessToken(tokens.access_token)
+      if (!user) throw new AppError(401, "UNAUTHENTICATED", "Your session has expired. Sign in again.")
+      accessToken = tokens.access_token
+      nextRefresh = tokens.refresh_token
+      authUserId = user.id
+    }
+    const staff = await query<{ active: boolean }>("select active from public.staff_users where auth_user_id = $1 and deleted_at is null", [authUserId])
     if (staff.rowCount && !staff.rows[0].active) throw new AppError(401, "ACCOUNT_DISABLED", "This account has been disabled.")
-    const client = await query<{ active: boolean }>("select active from public.clients where auth_user_id = $1 and deleted_at is null", [user.id])
+    const client = await query<{ active: boolean }>("select active from public.clients where auth_user_id = $1 and deleted_at is null", [authUserId])
     if (client.rowCount && !client.rows[0].active) throw new AppError(401, "ACCOUNT_DISABLED", "This account has been disabled.")
-    setAuthCookies(res, tokens.access_token, tokens.refresh_token)
-    ok(res, { accessToken: tokens.access_token, refreshToken: tokens.refresh_token })
+    setAuthCookies(res, accessToken, nextRefresh)
+    await rotatePlatformSession({
+      oldRefreshToken: refreshToken,
+      oldAccessToken: previousAccess,
+      authUserId,
+      accessToken,
+      refreshToken: nextRefresh,
+      req,
+    })
+    ok(res, { refreshed: true })
   } catch (error) {
     next(error)
   }
@@ -198,10 +262,10 @@ authRouter.post("/refresh", async (req, res, next) => {
 authRouter.post("/logout", requireAuth, async (req, res, next) => {
   try {
     const session = requireSession(req)
-    if (req.accessToken) await signOut(req.accessToken)
-    await revokeAppSessions(session.authUserId)
+    if (req.accessToken) await signOut(req.accessToken, "local")
+    await revokeCurrentSession(req.accessToken)
     clearAuthCookies(res)
-    await recordAudit(session, { action: "auth.logout", entityType: session.role === "client" ? "client" : "staff", entityId: session.userId, summary: "Signed out and revoked application sessions." })
+    await recordAudit(session, { action: "auth.logout", entityType: session.role === "client" ? "client" : "staff", entityId: session.userId, summary: "Signed out the current session." })
     ok(res, { signedOut: true })
   } catch (error) {
     next(error)
@@ -250,7 +314,9 @@ authRouter.post("/email-code/verify", async (req, res, next) => {
     const staff = await query<{ auth_user_id: string }>("select auth_user_id from public.staff_users where lower(email) = $1", [data.email])
     const authUserId = client.rows[0]?.auth_user_id ?? staff.rows[0]?.auth_user_id
     if (!authUserId) throw new AppError(401, "INVALID_CREDENTIALS", "Email or password is incorrect.")
-    const accessToken = await createAppSession(authUserId)
+    const issued = await createAppSession(authUserId)
+    const accessToken = issued.accessToken
+    const refreshToken = issued.refreshToken
     const staffUser = await query<{ id: string; name: string; role: string; active: boolean }>(
       "select id, name, role, active from public.staff_users where auth_user_id = $1",
       [authUserId]
@@ -258,7 +324,8 @@ authRouter.post("/email-code/verify", async (req, res, next) => {
     if (staffUser.rowCount) {
       if (!staffUser.rows[0].active) throw new AppError(403, "ACCOUNT_DISABLED", "This account has been disabled.")
       const siteIds = await siteIdsForStaff(staffUser.rows[0].role, staffUser.rows[0].id)
-      setAuthCookies(res, accessToken, accessToken)
+      setAuthCookies(res, accessToken, refreshToken)
+      await bindPlatformSession({ authUserId, accessToken, refreshToken, req })
       ok(res, {
         session: {
           userId: staffUser.rows[0].id,
@@ -270,17 +337,16 @@ authRouter.post("/email-code/verify", async (req, res, next) => {
           email: data.email,
           emailVerified: true,
           active: true,
-          capabilities: await loadCapabilities(staffUser.rows[0].role as Exclude<import("./permissions.js").Role, "client">),
+          capabilities: await loadCapabilities(staffUser.rows[0].role),
         },
-        accessToken,
-        refreshToken: accessToken,
       })
       return
     }
     const profile = await query("select id, first_name, last_name, home_site_id, active, email_verified_at from public.clients where auth_user_id = $1", [authUserId])
     if (!profile.rowCount || !profile.rows[0].active) throw new AppError(403, "ACCOUNT_DISABLED", "This account has been disabled. Recover it with an email code.")
     await query("update public.clients set email_verified_at = coalesce(email_verified_at, now()), updated_at = now() where id = $1", [profile.rows[0].id])
-    setAuthCookies(res, accessToken, accessToken)
+    setAuthCookies(res, accessToken, refreshToken)
+    await bindPlatformSession({ authUserId, accessToken, refreshToken, req })
     ok(res, {
       session: {
         userId: profile.rows[0].id,
@@ -293,8 +359,6 @@ authRouter.post("/email-code/verify", async (req, res, next) => {
         emailVerified: true,
         active: true,
       },
-      accessToken,
-      refreshToken: accessToken,
     })
   } catch (error) {
     next(error)
@@ -335,7 +399,9 @@ authRouter.post("/claim", async (req, res, next) => {
     ])
     const payload = await buildAuthPayload(data.email, data.password)
     setAuthCookies(res, payload.accessToken, payload.refreshToken)
-    ok(res, payload)
+    const user = await userFromAccessToken(payload.accessToken)
+    if (user) await bindPlatformSession({ authUserId: user.id, accessToken: payload.accessToken, refreshToken: payload.refreshToken, req })
+    ok(res, { session: payload.session })
   } catch (error) {
     next(error)
   }
@@ -371,6 +437,7 @@ authRouter.post("/password-reset", async (req, res, next) => {
     if (!authUserId) throw new AppError(400, "INVALID_CODE", "That reset link is no longer valid.")
     await setAuthPassword(authUserId, data.password)
     await revokeAppSessions(authUserId)
+    await revokeAllPlatformSessions(authUserId)
     const clientRow = await query<{ id: string }>("select id from public.clients where auth_user_id = $1", [authUserId])
     const staffRow = await query<{ id: string; role: string }>("select id, role from public.staff_users where auth_user_id = $1", [authUserId])
     if (clientRow.rowCount || staffRow.rowCount) {
@@ -410,6 +477,10 @@ authRouter.post("/password", requireAuth, async (req, res, next) => {
     await signInWithPassword(session.email, data.currentPassword)
     await setAuthPassword(session.authUserId, data.password)
     await revokeAppSessions(session.authUserId)
+    await revokeAllPlatformSessions(session.authUserId)
+    if (req.accessToken) await signOut(req.accessToken, "global")
+    clearAuthCookies(res)
+    await recordAudit(session, { action: "auth.password_change", entityType: session.role === "client" ? "client" : "staff", entityId: session.userId, summary: "Password changed and all sessions were revoked." })
     if (session.role === "client") {
       await notifyClientAccount(session.userId, "Your Dogs in Town password was changed. Sign in again with the new password.", `account.password:${session.userId}:${Date.now()}`)
     }
@@ -581,6 +652,7 @@ authRouter.post("/staff-invite/accept", async (req, res, next) => {
     await query("update public.staff_invites set accepted_at = now() where id = $1", [invite.rows[0].id])
     const payload = await buildAuthPayload(staff.rows[0].email, data.password)
     setAuthCookies(res, payload.accessToken, payload.refreshToken)
+    await bindPlatformSession({ authUserId, accessToken: payload.accessToken, refreshToken: payload.refreshToken, req })
     await recordAudit(
       {
         userId: staff.rows[0].id,
@@ -596,11 +668,44 @@ authRouter.post("/staff-invite/accept", async (req, res, next) => {
       },
       { action: "auth.staff_invite_accept", entityType: "staff", entityId: staff.rows[0].id, summary: "Staff invite accepted." }
     )
-    ok(res, payload)
+    ok(res, { session: payload.session })
   } catch (error) {
     next(error)
   }
 })
+
+authRouter.get("/sessions", requireAuth, async (req, res, next) => {
+  try {
+    const session = requireSession(req)
+    ok(res, await listPlatformSessions(session.authUserId, req.accessToken))
+  } catch (error) {
+    next(error)
+  }
+})
+
+authRouter.post("/sessions/revoke-others", requireAuth, async (req, res, next) => {
+  try {
+    const session = requireSession(req)
+    await revokeOtherSessions(session.authUserId, req.accessToken)
+    await recordAudit(session, { action: "security.revoke_others", entityType: session.role === "client" ? "client" : "staff", entityId: session.userId, summary: "Signed out other devices." })
+    ok(res, { revoked: true })
+  } catch (error) {
+    next(error)
+  }
+})
+
+async function refreshAppSessionFromLegacy(refreshToken: string) {
+  const crypto = await import("node:crypto")
+  const tokenHash = crypto.createHash("sha256").update(refreshToken).digest("hex")
+  const current = await query<{ auth_user_id: string }>(
+    "select auth_user_id from public.app_sessions where token_hash = $1 and expires_at > now()",
+    [tokenHash]
+  )
+  if (!current.rowCount) throw new AppError(401, "UNAUTHENTICATED", "Your session has expired. Sign in again.")
+  await query("update public.app_sessions set expires_at = now(), revoked_at = now() where token_hash = $1", [tokenHash])
+  const next = await createAppSession(current.rows[0].auth_user_id)
+  return { ...next, authUserId: current.rows[0].auth_user_id }
+}
 
 export function createInviteToken() {
   return randomBytes(32).toString("hex")

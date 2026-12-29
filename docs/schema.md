@@ -16,6 +16,7 @@ Migrations live in `supabase/migrations` and are applied with `npm run migrate`.
 | `202612230004_auth_notifications.sql` | Client email verification and active flags, notification preferences, inbox and delivery ledger |
 | `202612230005_phase1_internal_gaps.sql` | Transport windows, pause proofs, guest gift tokens, manager report scope, flea add-ons |
 | `202612230006_grooming_add_on_scope.sql` | Remove daycare extras from grooming services and flea fees from nails/ears/teeth |
+| `202612240001_core_platform.sql` | Settings, lockouts, platform sessions, email templates, job history, audit metadata, custom roles, file retention, health history and RLS on `job_locks` |
 
 ## Table groups
 

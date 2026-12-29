@@ -9,6 +9,7 @@ import { fulfillPurchase } from "../commerce/fulfillment.js"
 import { notifyPaymentFailed, notifyPaymentReceipt, notifyPurchaseCompleted } from "../notifications/events.js"
 import { notifyBookingEvent } from "../mail/booking-mail.js"
 import { acuityConfigured, acuityGetAppointment } from "./acuity.js"
+import { verifyAcuitySignature } from "./acuity-signature.js"
 import { notifyPaymentSettled } from "./outbound.js"
 import { constructStripeEvent, retrieveCheckoutSession, retrievePaymentMethod } from "./stripe.js"
 
@@ -180,8 +181,12 @@ webhooksRouter.post("/stripe", async (req, res, next) => {
 
 webhooksRouter.post("/acuity", async (req, res, next) => {
   try {
+    const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.from(typeof req.body === "string" ? req.body : "")
+    if (!verifyAcuitySignature(raw, req.header("x-acuity-signature"))) {
+      throw new AppError(401, "INVALID_WEBHOOK", "Acuity webhook signature is invalid.")
+    }
     if (!acuityConfigured()) pending("Acuity webhooks stay pending until Acuity is connected.")
-    const payload = req.body ?? {}
+    const payload = Object.fromEntries(new URLSearchParams(raw.toString("utf8")))
     const appointmentId = String(payload.appointmentID ?? payload.id ?? "")
     if (!appointmentId) throw new AppError(400, "INVALID_WEBHOOK", "Acuity appointment id is missing.")
     const appointment = await acuityGetAppointment(appointmentId)

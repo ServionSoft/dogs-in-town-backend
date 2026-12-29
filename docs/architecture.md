@@ -27,7 +27,9 @@ The API binds to `0.0.0.0` and reads `PORT` (default 4000). CORS is limited to `
 - `src/app.ts` applies Helmet, CORS, Stripe raw-body webhook parsing, JSON parsing, rate limiting, request logging and route mounts.
 - Route modules validate input with Zod, enforce session and capability checks, then run SQL.
 - Provider adapters live under `src/modules/integrations`. They call official APIs only when credentials are present and fail closed otherwise.
-- `src/database/pool.ts` opens a Postgres pool. The connection string is parsed manually because the database password can contain reserved URL characters.
+- `src/database/pool.ts` opens a Postgres pool. The connection string is parsed manually because the database password can contain reserved URL characters. TLS verification uses the Supabase CA and `rejectUnauthorized: true`.
+- Cookie mutations are CSRF-protected. Platform sessions are stored hashed in `platform_sessions`.
+- Admin consoles for settings, email, notifications, security, files, jobs and health read live API data.
 - `src/modules/auth/supabase-auth.ts` creates Auth users in SQL and signs in through GoTrue.
 
 ## Data access

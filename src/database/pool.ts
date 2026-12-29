@@ -1,6 +1,23 @@
+import fs from "node:fs"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
+
 import pg from "pg"
 
 import { env } from "../config/env.js"
+
+function sslConfig() {
+  if (!env.databaseSslRejectUnauthorized) {
+    return { rejectUnauthorized: false }
+  }
+  const configured = process.env.DATABASE_SSL_CA
+  const fallback = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../certs/supabase-prod-ca-2021.crt")
+  const caPath = configured || fallback
+  if (!fs.existsSync(caPath)) {
+    throw new Error("DATABASE_SSL_CA is missing. Provide the Supabase CA certificate to verify TLS.")
+  }
+  return { rejectUnauthorized: true, ca: fs.readFileSync(caPath, "utf8") }
+}
 
 function poolConfig(raw: string): pg.PoolConfig {
   const match = raw.match(/^postgres(?:ql)?:\/\/([^:]+):(.+)@([^:/]+):(\d+)\/([^?]+)/)
@@ -13,7 +30,7 @@ function poolConfig(raw: string): pg.PoolConfig {
     host: match[3],
     port: Number(match[4]),
     database: match[5],
-    ssl: { rejectUnauthorized: false },
+    ssl: sslConfig(),
     max: 10,
   }
 }

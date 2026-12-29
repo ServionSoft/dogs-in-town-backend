@@ -8,10 +8,12 @@ import { AppError, forbidden, notFound, pending, validation } from "../../shared
 import { ok } from "../../shared/http.js"
 import { parseInput } from "../../shared/validate.js"
 import { recordAudit } from "../audit/audit.js"
-import { ROLE_CAPABILITIES } from "../auth/permissions.js"
+import { PROTECTED_ADMIN_CAPABILITIES, ROLE_CAPABILITIES } from "../auth/permissions.js"
 import { createInviteToken, hashInviteToken } from "../auth/auth.routes.js"
-import { assertSiteAccess, requireCapability, requireSession } from "../auth/session.js"
-import { refreshIntegrationHealth, providerHealth } from "../integrations/health.js"
+import { assertKnownCapabilities, staffRoleExists } from "../auth/roles.js"
+import { revokeAllPlatformSessions } from "../auth/platform-sessions.js"
+import { assertClientAccess, assertSiteAccess, requireCapability, requireSession } from "../auth/session.js"
+import { providerHealth } from "../integrations/health.js"
 import { toPortalHealth } from "../integrations/health-map.js"
 import { runScheduledJobs } from "../jobs/run-jobs.js"
 import { staffInviteTemplate } from "../mail/templates.js"
@@ -27,7 +29,16 @@ adminRouter.use(requireAuth)
 adminRouter.get("/staff", async (req, res, next) => {
   try {
     await requireCapability(req, "users.manage")
-    const users = await query("select * from public.staff_users where deleted_at is null order by name")
+    const needle = typeof req.query.query === "string" && req.query.query.trim() ? `%${req.query.query.trim().toLowerCase()}%` : null
+    const users = await query(
+      `select s.*, coalesce(r.all_sites, s.role = 'admin') as all_sites
+       from public.staff_users s
+       left join public.platform_roles r on r.slug = s.role
+       where s.deleted_at is null
+         and ($1::text is null or lower(s.name) like $1 or lower(s.email) like $1 or lower(s.role) like $1)
+       order by s.name`,
+      [needle]
+    )
     const sites = await query<{ staff_id: string; site_id: string }>("select staff_id, site_id from public.staff_site_assignments")
     const allSites = await query<{ id: string }>("select id from public.sites where deleted_at is null order by name")
     ok(res, users.rows.map((user) => ({
@@ -35,7 +46,7 @@ adminRouter.get("/staff", async (req, res, next) => {
       name: user.name,
       email: user.email,
       role: user.role,
-      siteIds: user.role === "admin" ? allSites.rows.map((site) => site.id) : sites.rows.filter((row) => row.staff_id === user.id).map((row) => row.site_id),
+      siteIds: user.all_sites ? allSites.rows.map((site) => site.id) : sites.rows.filter((row) => row.staff_id === user.id).map((row) => row.site_id),
       isSharedShopLogin: user.is_shared_shop_login,
       active: user.active,
     })))
@@ -48,8 +59,10 @@ adminRouter.get("/roles", async (req, res, next) => {
   try {
     await requireCapability(req, "users.manage")
     const rows = await query<{ role: string; capability: string }>("select role, capability from public.role_capabilities")
-    const matrix = structuredClone(ROLE_CAPABILITIES) as Record<string, string[]>
-    for (const role of Object.keys(matrix)) matrix[role] = []
+    const roles = await query<{ slug: string }>("select slug from public.platform_roles where deleted_at is null order by slug")
+    const matrix: Record<string, string[]> = {}
+    for (const role of roles.rows) matrix[role.slug] = []
+    for (const role of Object.keys(ROLE_CAPABILITIES)) matrix[role] = matrix[role] ?? []
     for (const row of rows.rows) {
       matrix[row.role] = [...(matrix[row.role] ?? []), row.capability]
     }
@@ -65,14 +78,19 @@ adminRouter.get("/integrations", async (req, res, next) => {
     const rows = await query("select * from public.integration_status order by name")
     const items = []
     for (const row of rows.rows) {
-      const live = await refreshIntegrationHealth(row.provider)
+      const live = await providerHealth(row.provider)
+      const failed = await query<{ n: number }>(
+        `select count(*)::int as n from public.sync_exceptions
+         where provider = $1 and status in ('failed','retrying') and received_at > now() - interval '24 hours'`,
+        [row.provider]
+      )
       items.push({
         provider: row.provider,
         name: row.name,
         purpose: row.purpose,
         health: toPortalHealth(live.health),
         lastSyncAt: row.last_sync_at,
-        failedLast24h: row.failed_last_24h,
+        failedLast24h: failed.rows[0].n,
         isRequiredAtLaunch: row.is_required_at_launch,
       })
     }
@@ -88,13 +106,18 @@ adminRouter.get("/integrations/:provider", async (req, res, next) => {
     const row = await query("select * from public.integration_status where provider = $1", [req.params.provider])
     if (!row.rowCount) notFound("Integration")
     const live = await providerHealth(String(req.params.provider))
+    const failed = await query<{ n: number }>(
+      `select count(*)::int as n from public.sync_exceptions
+       where provider = $1 and status in ('failed','retrying') and received_at > now() - interval '24 hours'`,
+      [req.params.provider]
+    )
     ok(res, {
       provider: row.rows[0].provider,
       name: row.rows[0].name,
       purpose: row.rows[0].purpose,
       health: toPortalHealth(live.health),
       lastSyncAt: row.rows[0].last_sync_at,
-      failedLast24h: row.rows[0].failed_last_24h,
+      failedLast24h: failed.rows[0].n,
       isRequiredAtLaunch: row.rows[0].is_required_at_launch,
       connection: [{ label: "Status", value: live.detail }],
     })
@@ -140,8 +163,8 @@ adminRouter.get("/sync-events", async (req, res, next) => {
 
 adminRouter.post("/jobs/run", async (req, res, next) => {
   try {
-    await requireCapability(req, "integrations.view")
-    await runScheduledJobs()
+    await requireCapability(req, "jobs.manage")
+    await runScheduledJobs("manual")
     ok(res, { ran: true })
   } catch (error) {
     next(error)
@@ -240,7 +263,9 @@ adminRouter.get("/audit", async (req, res, next) => {
          and ($6::text is null or a.entity_type = $6)
          and ($7::date is null or (a.created_at at time zone 'Australia/Sydney')::date >= $7::date)
          and ($8::date is null or (a.created_at at time zone 'Australia/Sydney')::date <= $8::date)
-       order by a.created_at desc`,
+         and ($9::text is null or a.summary ilike $9 or a.action ilike $9 or a.entity_id ilike $9)
+       order by a.created_at desc
+       limit $10 offset $11`,
       [
         session.role,
         session.siteIds,
@@ -250,6 +275,32 @@ adminRouter.get("/audit", async (req, res, next) => {
         typeof req.query.entityType === "string" ? req.query.entityType : null,
         typeof req.query.from === "string" ? req.query.from : null,
         typeof req.query.to === "string" ? req.query.to : null,
+        typeof req.query.query === "string" && req.query.query.trim() ? `%${req.query.query.trim()}%` : null,
+        all ? 1000 : 25,
+        all ? 0 : (page - 1) * 25,
+      ]
+    )
+    const total = await query<{ n: number }>(
+      `select count(*)::int as n
+       from public.audit_logs a
+       where ($1::text = 'admin' or a.site_id is null or a.site_id = any($2))
+         and ($3::text is null or a.action = $3)
+         and ($4::uuid is null or a.actor_id = $4)
+         and ($5::text is null or a.site_id = $5)
+         and ($6::text is null or a.entity_type = $6)
+         and ($7::date is null or (a.created_at at time zone 'Australia/Sydney')::date >= $7::date)
+         and ($8::date is null or (a.created_at at time zone 'Australia/Sydney')::date <= $8::date)
+         and ($9::text is null or a.summary ilike $9 or a.action ilike $9 or a.entity_id ilike $9)`,
+      [
+        session.role,
+        session.siteIds,
+        typeof req.query.action === "string" ? req.query.action : null,
+        typeof req.query.actorId === "string" ? req.query.actorId : null,
+        typeof req.query.siteId === "string" ? req.query.siteId : null,
+        typeof req.query.entityType === "string" ? req.query.entityType : null,
+        typeof req.query.from === "string" ? req.query.from : null,
+        typeof req.query.to === "string" ? req.query.to : null,
+        typeof req.query.query === "string" && req.query.query.trim() ? `%${req.query.query.trim()}%` : null,
       ]
     )
     const items = rows.rows.map((row) => ({
@@ -262,14 +313,10 @@ adminRouter.get("/audit", async (req, res, next) => {
       entityType: row.entity_type,
       entityId: row.entity_id,
       summary: row.summary,
+      metadata: row.metadata ?? null,
       createdAt: new Date(row.created_at).toISOString(),
     }))
-    if (all) {
-      ok(res, { items, page: 1, pageSize: items.length, total: items.length })
-      return
-    }
-    const start = (page - 1) * 25
-    ok(res, { items: items.slice(start, start + 25), page, pageSize: 25, total: items.length })
+    ok(res, { items, page: all ? 1 : page, pageSize: all ? items.length : 25, total: total.rows[0].n })
   } catch (error) {
     next(error)
   }
@@ -338,12 +385,13 @@ adminRouter.patch("/staff/:id", async (req, res, next) => {
     const session = await requireCapability(req, "users.manage")
     const data = parseInput(
       z.object({
-        role: z.enum(["front_desk", "groomer", "driver", "manager", "admin"]),
+        role: z.string().trim().min(2).max(40),
         siteIds: z.array(z.string()).min(1),
         active: z.boolean(),
       }),
       req.body
     )
+    if (!(await staffRoleExists(data.role))) validation("Choose a valid staff role.")
     const user = await query("select id from public.staff_users where id = $1 and deleted_at is null", [req.params.id])
     if (!user.rowCount) notFound("Staff user")
     const previous = await query<{ auth_user_id: string | null; active: boolean }>(
@@ -353,6 +401,7 @@ adminRouter.patch("/staff/:id", async (req, res, next) => {
     await query("update public.staff_users set role=$2, active=$3, updated_at=now() where id=$1", [req.params.id, data.role, data.active])
     if (previous.rowCount && previous.rows[0].active && !data.active && previous.rows[0].auth_user_id) {
       await revokeAppSessions(previous.rows[0].auth_user_id)
+      await revokeAllPlatformSessions(previous.rows[0].auth_user_id)
     }
     await query("delete from public.staff_site_assignments where staff_id = $1", [req.params.id])
     for (const siteId of data.siteIds) {
@@ -372,12 +421,13 @@ adminRouter.post("/staff", async (req, res, next) => {
       z.object({
         name: z.string().trim().min(2).max(80),
         email: z.string().email(),
-        role: z.enum(["front_desk", "groomer", "driver", "manager", "admin"]),
+        role: z.string().trim().min(2).max(40),
         siteIds: z.array(z.string()).min(1),
         active: z.boolean(),
       }),
       req.body
     )
+    if (!(await staffRoleExists(data.role))) validation("Choose a valid staff role.")
     const sites = await query("select id from public.sites where id = any($1) and deleted_at is null", [data.siteIds])
     if (sites.rowCount !== data.siteIds.length) validation("Choose valid locations for this staff member.")
     const created = await query<{ id: string }>(
@@ -409,13 +459,35 @@ adminRouter.put("/roles", async (req, res, next) => {
   try {
     const session = await requireCapability(req, "users.manage")
     const matrix = parseInput(z.record(z.string(), z.array(z.string())), req.body)
-    await query("delete from public.role_capabilities")
+    const roles = await query<{ slug: string }>("select slug from public.platform_roles where deleted_at is null")
+    const allowedRoles = new Set(roles.rows.map((row) => row.slug))
     for (const [role, capabilities] of Object.entries(matrix)) {
-      for (const capability of capabilities) {
-        await query("insert into public.role_capabilities (role, capability) values ($1,$2)", [role, capability])
-      }
+      if (!allowedRoles.has(role) || role === "client") validation(`Unknown role: ${role}`)
+      assertKnownCapabilities(capabilities)
     }
-    await recordAudit(session, { action: "roles.update", entityType: "roles", entityId: "roles", summary: "Updated role capabilities." })
+    for (const role of allowedRoles) {
+      if (!Object.prototype.hasOwnProperty.call(matrix, role)) validation(`The permission matrix must include ${role}.`)
+    }
+    const adminCaps = matrix.admin ?? []
+    for (const capability of PROTECTED_ADMIN_CAPABILITIES) {
+      if (!adminCaps.includes(capability)) validation("Admin must keep user, settings and security management.")
+    }
+    const before = await query<{ role: string; capability: string }>("select role, capability from public.role_capabilities")
+    await withTransaction(async (client) => {
+      await client.query("delete from public.role_capabilities")
+      for (const [role, capabilities] of Object.entries(matrix)) {
+        for (const capability of capabilities) {
+          await client.query("insert into public.role_capabilities (role, capability) values ($1,$2)", [role, capability])
+        }
+      }
+      await recordAudit(session, {
+        action: "roles.update",
+        entityType: "roles",
+        entityId: "roles",
+        summary: "Updated role capabilities.",
+        metadata: { before: before.rows, after: matrix },
+      }, client)
+    })
     ok(res, matrix)
   } catch (error) {
     next(error)
@@ -619,6 +691,7 @@ adminRouter.post("/wallet/credit", async (req, res, next) => {
   try {
     const session = await requireCapability(req, "wallet.adjust")
     const data = parseInput(z.object({ clientId: z.string().uuid(), amountCents: z.number().int().positive(), reason: z.string().min(3) }), req.body)
+    await assertClientAccess(session, data.clientId)
     await query("insert into public.wallet_accounts (client_id) values ($1) on conflict do nothing", [data.clientId])
     await query(
       "insert into public.wallet_entries (client_id, type, amount_cents, reason, created_by) values ($1,'credit_issued',$2,$3,$4)",
@@ -643,6 +716,7 @@ adminRouter.post("/wallet/adjust", async (req, res, next) => {
       }),
       req.body
     )
+    await assertClientAccess(session, data.clientId)
     if (data.direction === "debit") {
       const balance = await query<{ balance: string }>(
         "select coalesce(sum(amount_cents),0)::text as balance from public.wallet_entries where client_id = $1",

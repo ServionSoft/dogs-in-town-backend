@@ -313,59 +313,26 @@ export async function notifySiteStaff(input: {
      from public.staff_users s
      left join public.staff_site_assignments a on a.staff_id = s.id
      where s.active and s.deleted_at is null
-       and (s.role = 'admin' or (s.role in ('front_desk', 'manager') and a.site_id = $1))`,
+       and (
+         s.role = 'admin'
+         or exists (select 1 from public.platform_roles r where r.slug = s.role and r.all_sites and r.deleted_at is null)
+         or a.site_id = $1
+       )`,
     [input.siteId]
   )
   if (!staff.rowCount) return
-  const emailReady = mailConfigured()
-  const keys = staff.rows.map((user) => `${input.idempotencyKey}:${user.id}:in_app`)
-  const existing = await query<{ idempotency_key: string }>(
-    "select idempotency_key from public.notification_deliveries where idempotency_key = any($1)",
-    [keys]
-  )
-  const seen = new Set(existing.rows.map((row) => row.idempotency_key))
-  const pending = staff.rows.filter((user) => !seen.has(`${input.idempotencyKey}:${user.id}:in_app`))
-  if (!pending.length) return
-  const created = await query<{ id: string; recipient_id: string }>(
-    `insert into public.notifications (recipient_kind, recipient_id, type, category, title, body, href)
-     select 'staff', staff_id, $2, 'operational', $3, $4, $5
-     from unnest($1::uuid[]) as staff_id
-     returning id, recipient_id`,
-    [pending.map((user) => user.id), input.type, input.title, input.body, input.href]
-  )
-  const emails = created.rows.map((row) => pending.find((user) => user.id === row.recipient_id)?.email ?? null)
-  const notificationIds = created.rows.map((row) => row.id)
-  const recipientIds = created.rows.map((row) => row.recipient_id)
-  await query(
-    `insert into public.notification_deliveries (
-       notification_id, recipient_kind, recipient_id, channel, status, provider, attempts, idempotency_key
-     )
-     select notification_id, 'staff', recipient_id, 'in_app', 'accepted', 'internal', 1,
-            $3 || recipient_id::text || ':in_app'
-     from unnest($1::uuid[], $2::uuid[]) as rows(notification_id, recipient_id)
-     on conflict (idempotency_key) do nothing`,
-    [notificationIds, recipientIds, `${input.idempotencyKey}:`]
-  )
-  await query(
-    `insert into public.notification_deliveries (
-       notification_id, recipient_kind, recipient_id, channel, status, attempts, last_error,
-       idempotency_key, to_email, subject, body_text, body_html, next_attempt_at
-     )
-     select notification_id, 'staff', recipient_id, 'email', $4, 0, $5,
-            $6 || recipient_id::text || ':email', email, $7, $8, $9, $10
-     from unnest($1::uuid[], $2::uuid[], $3::text[]) as rows(notification_id, recipient_id, email)
-     on conflict (idempotency_key) do nothing`,
-    [
-      notificationIds,
-      recipientIds,
-      emails,
-      emailReady ? "queued" : "not_configured",
-      emailReady ? null : "Email delivery is not configured.",
-      `${input.idempotencyKey}:`,
-      input.template.subject,
-      input.template.text,
-      input.template.html,
-      emailReady ? new Date() : null,
-    ]
-  )
+  for (const user of staff.rows) {
+    await notify({
+      recipientKind: "staff",
+      recipientId: user.id,
+      email: user.email,
+      type: input.type,
+      category: "operational",
+      title: input.title,
+      body: input.body,
+      href: input.href,
+      idempotencyKey: `${input.idempotencyKey}:${user.id}`,
+      template: input.template,
+    })
+  }
 }

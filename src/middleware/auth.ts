@@ -1,11 +1,13 @@
 import type { NextFunction, Request, Response } from "express"
 
 import { query } from "../database/pool.js"
-import { ACCESS_COOKIE, allowedOrigins, readCookie } from "../modules/auth/cookies.js"
+import { ACCESS_COOKIE, readCookie } from "../modules/auth/cookies.js"
+import { assertPlatformSession } from "../modules/auth/platform-sessions.js"
+import { staffHasAllSites } from "../modules/auth/session.js"
 import { userFromAccessToken } from "../modules/auth/supabase-auth.js"
 import type { Role } from "../modules/auth/permissions.js"
 import type { Session } from "../modules/auth/session.js"
-import { forbidden, unauthorized } from "../shared/errors.js"
+import { unauthorized } from "../shared/errors.js"
 
 async function sessionForAuthUser(authUserId: string, email: string, impersonatingClientId: string | null): Promise<Session | null> {
   const staff = await query<{
@@ -18,11 +20,12 @@ async function sessionForAuthUser(authUserId: string, email: string, impersonati
   if (staff.rowCount) {
     const user = staff.rows[0]
     if (!user.active) return null
+    const allSites = await staffHasAllSites(user.role)
     const sites = await query<{ site_id: string }>(
-      user.role === "admin"
+      allSites
         ? "select id as site_id from public.sites where deleted_at is null order by name"
         : "select site_id from public.staff_site_assignments where staff_id = $1 order by site_id",
-      user.role === "admin" ? [] : [user.id]
+      allSites ? [] : [user.id]
     )
     const siteIds = sites.rows.map((row) => row.site_id)
     return {
@@ -73,12 +76,9 @@ export async function optionalAuth(req: Request, _res: Response, next: NextFunct
     const cookieToken = readCookie(req.header("cookie"), ACCESS_COOKIE)
     const token = bearer ?? cookieToken
     if (!token) return next()
-    if (!bearer && cookieToken && !["GET", "HEAD", "OPTIONS"].includes(req.method)) {
-      const origin = req.header("origin")
-      if (origin && !allowedOrigins().includes(origin)) forbidden()
-    }
     const user = await userFromAccessToken(token)
     if (!user) return next()
+    if (!(await assertPlatformSession(token, user.id, req))) return next()
     const impersonation = req.header("x-impersonate-client-id")
     let impersonating: string | null = null
     if (impersonation) {

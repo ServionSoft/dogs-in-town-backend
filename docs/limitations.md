@@ -6,7 +6,7 @@ The portal is connected to the Express API and Postgres. Live third-party system
 
 - Acuity credentials are absent. Availability returns no slots. Staff cannot confirm a request, because confirmation now requires an Acuity appointment.
 - Stripe keys are absent. Card checkout, purchases, pay links and staff card charges fail closed. No successful card payment is recorded.
-- Mail (SMTP or Resend) is absent. OTP, verification, claim, reset, invite and other transactional emails cannot be delivered until mail is configured. In-app notifications still persist. Email rows stay `not_configured` rather than `accepted`. The retry job can send stored transactional messages after mail is connected. Redacted OTP rows are not retried.
+- Mail adapters exist for SMTP and Resend. When neither provider is configured, OTP fails closed and other email rows stay `not_configured`. A configured provider is marked `accepted` only after that provider accepts the message. Acceptance is not mailbox delivery. Redacted OTP rows are not retried.
 - Xero, Lightspeed, Mailchimp, GA4, Meta, WhatsApp Cloud API and Deputy credentials are absent. Adapters and health checks exist; posting and sync stay disconnected.
 - Shopify remains an external Shop Online link only.
 

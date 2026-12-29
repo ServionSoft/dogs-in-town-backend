@@ -29,6 +29,10 @@ Vitest is configured to ignore `dist/` so compiled copies are not run twice.
 
 Tests create throwaway `@example.com` customers and staff. They write to the connected database. Do not point tests at a production dataset you cannot afford to dirty.
 
+`tests/core-platform.test.ts` covers signature, template escaping and capability whitelist helpers.
+
+`tests/security.test.ts` covers unauthenticated admin access, CSRF origin/token rejection, generic login failure, unsigned Acuity webhooks and public settings without secrets. Cookie-authenticated test posts send Origin and `X-CSRF-Token`. Login and register responses set HttpOnly cookies and do not return tokens in JSON.
+
 ## Frontend
 
 ```bash

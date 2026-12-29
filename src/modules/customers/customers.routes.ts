@@ -7,7 +7,8 @@ import { notFound } from "../../shared/errors.js"
 import { ok } from "../../shared/http.js"
 import { parseInput } from "../../shared/validate.js"
 import { recordAudit } from "../audit/audit.js"
-import { assertClientAccess, effectiveClientId, requireCapability, requireSession } from "../auth/session.js"
+import { assertClientAccess, effectiveClientId, hasCapability, requireCapability, requireSession, staffHasAllSites } from "../auth/session.js"
+import { revokeAllPlatformSessions } from "../auth/platform-sessions.js"
 import { revokeAppSessions } from "../auth/supabase-auth.js"
 import { notifyClientAccount } from "../notifications/events.js"
 import { mapClient, mapDog, walletBalance } from "../people/mappers.js"
@@ -147,7 +148,10 @@ customersRouter.post("/me/deactivate", async (req, res, next) => {
     const client = await query<{ auth_user_id: string | null }>("select auth_user_id from public.clients where id = $1", [clientId])
     if (!client.rowCount) notFound("Client")
     await query("update public.clients set active = false, updated_at = now() where id = $1", [clientId])
-    if (client.rows[0].auth_user_id) await revokeAppSessions(client.rows[0].auth_user_id)
+    if (client.rows[0].auth_user_id) {
+      await revokeAppSessions(client.rows[0].auth_user_id)
+      await revokeAllPlatformSessions(client.rows[0].auth_user_id)
+    }
     await recordAudit(session, { action: "client.deactivate", entityType: "client", entityId: clientId, summary: "Customer deactivated their account." })
     await notifyClientAccount(clientId, "Your Dogs in Town account has been deactivated. Use account recovery to restore access.", `account.deactivated:${clientId}:${Date.now()}`)
     ok(res, { active: false })
@@ -167,7 +171,10 @@ customersRouter.patch("/:id/status", async (req, res, next) => {
     )
     if (!client.rowCount) notFound("Client")
     await query("update public.clients set active = $2, updated_at = now() where id = $1", [req.params.id, data.active])
-    if (!data.active && client.rows[0].auth_user_id) await revokeAppSessions(client.rows[0].auth_user_id)
+    if (!data.active && client.rows[0].auth_user_id) {
+      await revokeAppSessions(client.rows[0].auth_user_id)
+      await revokeAllPlatformSessions(client.rows[0].auth_user_id)
+    }
     await notifyClientAccount(
       String(req.params.id),
       data.active ? "Your Dogs in Town account has been reactivated." : "Your Dogs in Town account has been deactivated. Use account recovery to restore access.",
@@ -190,10 +197,21 @@ customersRouter.get("/", async (req, res, next) => {
   try {
     const session = await requireCapability(req, "clients.view")
     const queryText = String(req.query.query ?? "").trim().toLowerCase()
-    const siteId = typeof req.query.siteId === "string" ? req.query.siteId : session.role === "admin" ? null : session.activeSiteId
+    const allSites = await staffHasAllSites(session.role)
+    const siteId = typeof req.query.siteId === "string" ? req.query.siteId : allSites ? null : session.activeSiteId
     const page = Math.max(1, Number(req.query.page ?? 1))
     const pageSize = Math.min(50, Math.max(1, Number(req.query.pageSize ?? 20)))
-    const sites = session.role === "admin" ? null : session.siteIds
+    const sites = allSites ? null : session.siteIds
+    const needle = queryText ? `%${queryText}%` : null
+    const total = await query<{ n: number }>(
+      `select count(*)::int as n from public.clients c
+       where c.deleted_at is null
+         and ($1::text[] is null or c.home_site_id = any($1))
+         and ($2::text is null or c.home_site_id = $2)
+         and ($3::text is null or lower(c.first_name || ' ' || c.last_name) like $3 or lower(c.email) like $3 or c.phone like $3
+              or exists (select 1 from public.dogs d where d.client_id = c.id and d.deleted_at is null and lower(d.name) like $3))`,
+      [sites, siteId, needle]
+    )
     const rows = await query(
       `select c.*, coalesce(array_agg(d.name) filter (where d.id is not null), '{}') as dog_names,
               bool_or(exists(select 1 from public.dog_flags f where f.dog_id = d.id)) as has_flags
@@ -203,27 +221,24 @@ customersRouter.get("/", async (req, res, next) => {
        where c.deleted_at is null
          and ($1::text[] is null or c.home_site_id = any($1))
          and ($2::text is null or c.home_site_id = $2)
+         and ($3::text is null or lower(c.first_name || ' ' || c.last_name) like $3 or lower(c.email) like $3 or c.phone like $3
+              or exists (select 1 from public.dogs dx where dx.client_id = c.id and dx.deleted_at is null and lower(dx.name) like $3))
        group by c.id
-       order by c.first_name, c.last_name`,
-      [sites, siteId]
+       order by c.first_name, c.last_name
+       limit $4 offset $5`,
+      [sites, siteId, needle, pageSize, (page - 1) * pageSize]
     )
-    const items = rows.rows
-      .map((row) => ({
-        id: row.id,
-        name: `${row.first_name} ${row.last_name}`,
-        email: row.email,
-        phone: row.phone,
-        homeSiteId: row.home_site_id,
-        dogNames: row.dog_names,
-        hasFlags: Boolean(row.has_flags),
-        hasCardOnFile: Boolean(row.has_card),
-      }))
-      .filter((item) => {
-        if (!queryText) return true
-        return [item.name, item.email, item.phone, ...item.dogNames].join(" ").toLowerCase().includes(queryText)
-      })
-    const start = (page - 1) * pageSize
-    ok(res, { items: items.slice(start, start + pageSize), page, pageSize, total: items.length })
+    const items = rows.rows.map((row) => ({
+      id: row.id,
+      name: `${row.first_name} ${row.last_name}`,
+      email: row.email,
+      phone: row.phone,
+      homeSiteId: row.home_site_id,
+      dogNames: row.dog_names,
+      hasFlags: Boolean(row.has_flags),
+      hasCardOnFile: Boolean(row.has_card),
+    }))
+    ok(res, { items, page, pageSize, total: total.rows[0].n })
   } catch (error) {
     next(error)
   }
@@ -266,7 +281,7 @@ customersRouter.get("/:id/staff", async (req, res, next) => {
       notes: data.client.notes,
       address: addressParts.join(", "),
       homeSiteName: site.rows[0]?.name ?? data.client.homeSiteId,
-      canImpersonate: session.role === "admin" || session.role === "manager",
+      canImpersonate: await hasCapability(session, "login_on_behalf"),
       active: data.client.active,
       emailVerified: data.client.emailVerified,
       dogs: data.dogs.map((dog) => ({

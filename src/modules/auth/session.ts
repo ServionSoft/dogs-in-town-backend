@@ -32,7 +32,7 @@ export async function loadCapabilities(role: Exclude<Role, "client">) {
     [role]
   )
   if (rows.rowCount) return rows.rows.map((row) => row.capability)
-  return ROLE_CAPABILITIES[role]
+  return ROLE_CAPABILITIES[role] ?? []
 }
 
 export async function hasCapability(session: Session, capability: Capability) {
@@ -60,6 +60,15 @@ export function accessibleSiteIds(session: Session) {
 export function assertSiteAccess(session: Session, siteId: string) {
   if (session.role === "admin") return
   if (!session.siteIds.includes(siteId)) forbidden()
+}
+
+export async function staffHasAllSites(role: string) {
+  if (role === "admin") return true
+  const row = await query<{ all_sites: boolean }>(
+    "select all_sites from public.platform_roles where slug = $1 and deleted_at is null",
+    [role]
+  )
+  return Boolean(row.rows[0]?.all_sites)
 }
 
 export function effectiveClientId(session: Session) {

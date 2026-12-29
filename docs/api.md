@@ -11,7 +11,10 @@ Authenticated requests send `Authorization: Bearer <accessToken>` or the `dit.ac
 ## Auth
 
 - `POST /auth/register`
+- `GET /auth/csrf`
 - `POST /auth/login`
+- `GET /auth/sessions`
+- `POST /auth/sessions/revoke-others`
 - `POST /auth/refresh`
 - `POST /auth/logout`
 - `GET /auth/session`
@@ -101,6 +104,19 @@ Quote drafts accept `attendees: 0` because the booking wizard starts with that d
 ## Admin, reports, files
 
 Admin covers staff, roles, integrations, sync events, audit, approvals, forms, terms, rules, coupons, wallet adjustments, refunds of already settled payments, Xero mapping metadata and catalogue patches.
+
+Platform consoles:
+
+- `GET/PUT /admin/settings`, `POST /admin/settings/logo`
+- `GET /admin/email`, `POST /admin/email/test`, template list/update/preview
+- `GET /admin/notifications/deliveries`, retry and bulk retry
+- `GET /admin/security`, session revoke, account unlock
+- `GET /admin/files`, orphans, soft-delete, purge
+- `GET /admin/jobs`, history, manual run
+- `GET /admin/health`
+- `GET /admin/roles/catalog`, `POST /admin/roles/custom`
+- `POST /admin/staff/:id/invite/resend`
+- Public `GET /settings`
 
 Reports: filters plus overview, no-shows, deposits, lapsed, inactive packages, memberships, retention, intro, daily and CSV export.
 

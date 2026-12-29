@@ -1,4 +1,5 @@
 import { notify } from "../notifications/notify.js"
+import { renderStoredTemplate } from "./db-templates.js"
 import {
   bookingCancelledTemplate,
   bookingConfirmedTemplate,
@@ -14,7 +15,7 @@ export async function notifyBookingEvent(input: {
   href: string
   startAt?: string
 }) {
-  const template =
+  const fallback =
     input.type === "booking.confirmed"
       ? bookingConfirmedTemplate(input.reference)
       : input.type === "booking.cancelled"
@@ -22,6 +23,15 @@ export async function notifyBookingEvent(input: {
         : input.type === "booking.rescheduled"
           ? bookingRescheduledTemplate(input.reference, input.startAt ?? "")
           : bookingRequestTemplate(input.reference)
+  const templateId =
+    input.type === "booking.confirmed"
+      ? "booking_confirmed"
+      : input.type === "booking.cancelled"
+        ? "booking_cancelled"
+        : input.type === "booking.rescheduled"
+          ? "booking_rescheduled"
+          : "booking_request"
+  const template = await renderStoredTemplate(templateId, { reference: input.reference, startAt: input.startAt ?? "" }, fallback)
   return notify({
     recipientKind: "client",
     recipientId: input.clientId,

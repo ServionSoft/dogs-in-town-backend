@@ -1,12 +1,11 @@
 import request from "supertest"
 import { afterAll, describe, expect, it } from "vitest"
 
-import { createApp } from "../src/app.js"
+import { accessTokenFrom, app, authPost } from "./http.js"
 import { pool } from "../src/database/pool.js"
 import { createAuthUser } from "../src/modules/auth/supabase-auth.js"
 import { takeCapturedMail } from "../src/modules/mail/mailer.js"
 
-const app = createApp()
 const stamp = Date.now()
 
 async function latestCode(email: string) {
@@ -19,7 +18,7 @@ async function latestCode(email: string) {
 async function registerClient() {
   const email = `phase1.fix.${stamp}.${Math.random().toString(16).slice(2)}@example.com`
   const password = "PhaseOneTest1"
-  const registered = await request(app).post("/api/v1/auth/register").send({
+  const registered = await authPost("/api/v1/auth/register").send({
     firstName: "Phase",
     lastName: "Fix",
     email,
@@ -29,7 +28,7 @@ async function registerClient() {
     confirmPassword: password,
   })
   expect(registered.status).toBe(201)
-  const token = registered.body.data.accessToken as string
+  const token = accessTokenFrom(registered)
   const code = await latestCode(email)
   const verified = await request(app).post("/api/v1/auth/verify-email").set("Authorization", `Bearer ${token}`).send({ code })
   expect(verified.status).toBe(200)
@@ -45,9 +44,9 @@ async function staffToken(role: "admin" | "manager" | "front_desk", siteId = "pa
     [authUserId, `${role} ${stamp}`, email, role]
   )
   await pool.query("insert into public.staff_site_assignments (staff_id, site_id) values ($1,$2)", [staff.rows[0].id, siteId])
-  const login = await request(app).post("/api/v1/auth/login").send({ email, password })
+  const login = await authPost("/api/v1/auth/login").send({ email, password })
   expect(login.status).toBe(200)
-  return { token: login.body.data.accessToken as string, capabilities: login.body.data.session.capabilities as string[], staffId: staff.rows[0].id }
+  return { token: accessTokenFrom(login), capabilities: login.body.data.session.capabilities as string[], staffId: staff.rows[0].id }
 }
 
 afterAll(async () => {

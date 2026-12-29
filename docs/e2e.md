@@ -43,10 +43,28 @@ A Paddington manager signed in, opened `/staff/notifications`, and after a verif
 
 API upload of a PNG photo and a PDF document returned 201. Unauthenticated photo read returned 401. Authenticated staff read redirected to a signed storage URL.
 
+## Core platform verification, 24 December 2026
+
+Local servers: frontend `http://localhost:3000`, API `http://localhost:4000`.
+
+- `GET /health` returned 200. `GET /api/v1/settings` returned 200. Unauthenticated `GET /api/v1/admin/settings` and `GET /api/v1/admin/health` returned 401.
+- Homepage and `/locations` loaded public catalogue and site data. Public description came from settings.
+- `/register` loaded the create-account form and usual-location control.
+- A leftover front-desk session opened `/staff/today` for Paddington. Capacity 24, booked 0. `/admin/settings` and `/admin/health` showed the permission gate for that role. `localStorage` held `dit.session` and `dit.activeSite` only. No access or refresh tokens were stored there.
+- Sign out called `POST /api/v1/auth/logout` with 200, cleared local session keys, and returned to `/`.
+- After logout, `/admin/settings` redirected to `/login?next=%2Fadmin%2Fsettings`. `/staff/today` redirected to `/login?next=%2Fstaff%2Ftoday`.
+- Failed password login for `nobody@example.com` returned 401. The page showed `Email or password is incorrect.` The login 401 did not call a successful refresh.
+- `/dev/login-as` loaded in development and stated that demo impersonation is disabled.
+- Mobile viewport 390×844 showed the homepage with the collapsed menu.
+- Connected database counts after this run: clients 150, staff 202, platform settings 1, email templates 19, platform roles 5, job locks 7, `job_locks` RLS enabled.
+
 ## What was not completed in the browser
 
+- Successful customer, staff or admin password login, because no credentials were used in this run.
+- Admin settings save/reload, email test send, notification retry UI, file manager, job history and health dashboard after an admin sign-in.
 - Booking confirmation through the customer wizard, because no Acuity slot exists.
 - Live card payment.
 - OTP email receipt.
 - Browser file-picker upload. Upload was verified through the API.
 - Live mailbox delivery of verification, recovery, reset, invite and booking emails.
+- Cross-site denial with two live staff accounts.

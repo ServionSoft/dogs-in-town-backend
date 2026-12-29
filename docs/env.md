@@ -10,6 +10,8 @@ Never commit `.env`. Copy from `.env.example`.
 | `PORT` | API port, default 4000 |
 | `CORS_ORIGIN` | Allowed browser origin, local default `http://localhost:3000` |
 | `database_url` / `APP_DATABASE_URL` | Postgres connection string |
+| `DATABASE_SSL_REJECT_UNAUTHORIZED` | Defaults to `true`. Set `false` only for a documented emergency. |
+| `DATABASE_SSL_CA` | Optional path to the Supabase CA certificate. Defaults to `certs/supabase-prod-ca-2021.crt`. |
 | `SUPABASE_URL` | Project URL |
 | `SUPABASE_PUBLISHABLE_KEY` | Auth password grant and token checks |
 | `SUPABASE_SERVICE_ROLE_KEY` | Storage upload and signed URLs |

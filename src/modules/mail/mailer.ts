@@ -4,6 +4,7 @@ import { env, isProduction } from "../../config/env.js"
 import { AppError } from "../../shared/errors.js"
 import { logger } from "../../shared/logger.js"
 import { providerFetch } from "../../shared/provider-http.js"
+import { renderStoredTemplate } from "./db-templates.js"
 import { otpTemplate, staffInviteTemplate, type MailTemplate } from "./templates.js"
 
 export type MailMessage = {
@@ -84,7 +85,7 @@ export async function sendMail(message: MailMessage): Promise<MailResult> {
     return { accepted: true, transport: "smtp", providerReference: result.messageId ?? null }
   }
   if (!isProduction) {
-    logger.info({ to: message.to, subject: message.subject }, "Email transport is not configured")
+    logger.info({ subject: message.subject }, "Email transport is not configured")
   }
   throw new AppError(503, "EMAIL_NOT_CONFIGURED", "Email delivery is not configured. Ask an administrator to connect mail.")
 }
@@ -94,9 +95,12 @@ export async function sendTemplate(to: string, mail: MailTemplate) {
 }
 
 export async function sendCodeEmail(to: string, purpose: string, code: string) {
-  return sendTemplate(to, otpTemplate(purpose, code))
+  const templateId = purpose === "reset" ? "password_reset" : "otp"
+  const fallback = otpTemplate(purpose, code)
+  return sendTemplate(to, await renderStoredTemplate(templateId, { code }, fallback))
 }
 
 export async function sendInviteEmail(to: string, name: string, activateUrl: string) {
-  return sendTemplate(to, staffInviteTemplate(name, activateUrl))
+  const fallback = staffInviteTemplate(name, activateUrl)
+  return sendTemplate(to, await renderStoredTemplate("staff_invite", { name, activateUrl }, fallback))
 }

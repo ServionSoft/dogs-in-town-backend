@@ -1,7 +1,7 @@
 import request from "supertest"
 import { afterAll, describe, expect, it } from "vitest"
 
-import { createApp } from "../src/app.js"
+import { accessTokenFrom, app, authPost } from "./http.js"
 import { pool } from "../src/database/pool.js"
 import { createAuthUser } from "../src/modules/auth/supabase-auth.js"
 import { takeCapturedMail } from "../src/modules/mail/mailer.js"
@@ -19,7 +19,6 @@ async function verifyClient(email: string, token: string) {
   expect(verified.status).toBe(200)
 }
 
-const app = createApp()
 const stamp = Date.now()
 const clientA = {
   firstName: "Phase",
@@ -59,10 +58,10 @@ describe("health and catalogue", () => {
 
 describe("customer auth and isolation", () => {
   it("registers, creates a dog, and blocks another customer", async () => {
-    const registered = await request(app).post("/api/v1/auth/register").send(clientA)
+    const registered = await authPost("/api/v1/auth/register").send(clientA)
     expect(registered.status).toBe(201)
     expect(registered.body.data.session.emailVerified).toBe(false)
-    const tokenA = registered.body.data.accessToken as string
+    const tokenA = accessTokenFrom(registered)
     const blocked = await request(app)
       .post("/api/v1/bookings")
       .set("Authorization", `Bearer ${tokenA}`)
@@ -84,9 +83,9 @@ describe("customer auth and isolation", () => {
       })
     expect(dog.status).toBe(201)
 
-    const other = await request(app).post("/api/v1/auth/register").send(clientB)
+    const other = await authPost("/api/v1/auth/register").send(clientB)
     expect(other.status).toBe(201)
-    const tokenB = other.body.data.accessToken as string
+    const tokenB = accessTokenFrom(other)
     await verifyClient(clientB.email, tokenB)
 
     const isolated = await request(app).get(`/api/v1/dogs/${dog.body.data.id}`).set("Authorization", `Bearer ${tokenB}`)
@@ -101,9 +100,9 @@ describe("customer auth and isolation", () => {
 
 describe("booking and phase 2 pending states", () => {
   it("returns pending availability and stores a requested booking without claiming payment", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
+    const login = await authPost("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
     expect(login.status).toBe(200)
-    const token = login.body.data.accessToken as string
+    const token = accessTokenFrom(login)
     const dogs = await request(app).get("/api/v1/dogs").set("Authorization", `Bearer ${token}`)
     const dogId = dogs.body.data[0].id as string
     const services = await request(app).get("/api/v1/services")
@@ -152,8 +151,8 @@ describe("booking and phase 2 pending states", () => {
   })
 
   it("calculates booking quotes on the server", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
+    const token = accessTokenFrom(login)
     const services = await request(app).get("/api/v1/services")
     const category = services.body.data.find((item: { variants: { id: string; priceCents: number }[] }) => item.variants.length > 0)
     const quote = await request(app)
@@ -180,8 +179,8 @@ describe("booking and phase 2 pending states", () => {
   })
 
   it("prices a two-dog package once and stores booking totals that match the quote", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
+    const token = accessTokenFrom(login)
     const secondDog = await request(app)
       .post("/api/v1/dogs")
       .set("Authorization", `Bearer ${token}`)
@@ -228,8 +227,8 @@ describe("booking and phase 2 pending states", () => {
 
 describe("staff isolation and reports", () => {
   it("blocks customers from staff and report endpoints", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
+    const token = accessTokenFrom(login)
     const staff = await request(app).get("/api/v1/staff/today?date=2026-12-21").set("Authorization", `Bearer ${token}`)
     const reports = await request(app).get("/api/v1/reports/filters").set("Authorization", `Bearer ${token}`)
     expect(staff.status).toBe(403)
@@ -245,9 +244,9 @@ describe("staff isolation and reports", () => {
       [authUserId, email]
     )
     await pool.query("insert into public.staff_site_assignments (staff_id, site_id) values ($1,'paddington')", [staff.rows[0].id])
-    const login = await request(app).post("/api/v1/auth/login").send({ email, password })
+    const login = await authPost("/api/v1/auth/login").send({ email, password })
     expect(login.status).toBe(200)
-    const token = login.body.data.accessToken as string
+    const token = accessTokenFrom(login)
     const alexandria = await pool.query<{ id: string }>("select id from public.bookings where site_id = 'alexandria' limit 1")
     if (alexandria.rowCount) {
       const blocked = await request(app).get(`/api/v1/staff/bookings/${alexandria.rows[0].id}`).set("Authorization", `Bearer ${token}`)
@@ -266,8 +265,8 @@ describe("staff isolation and reports", () => {
       "insert into public.staff_users (auth_user_id, name, email, role, active) values ($1,'Admin Test',$2,'admin',true)",
       [authUserId, email]
     )
-    const login = await request(app).post("/api/v1/auth/login").send({ email, password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email, password })
+    const token = accessTokenFrom(login)
     expect(login.body.data.session.siteIds).toHaveLength(5)
     expect(login.body.data.session.activeSiteId).toBeTruthy()
     const filters = await request(app).get("/api/v1/reports/filters").set("Authorization", `Bearer ${token}`)
@@ -285,8 +284,8 @@ describe("staff isolation and reports", () => {
 
 describe("checkout discounts and payment safety", () => {
   it("applies wallet credit on checkout preview without charging a card", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
+    const token = accessTokenFrom(login)
     const session = await request(app).get("/api/v1/auth/session").set("Authorization", `Bearer ${token}`)
     const clientId = session.body.data.userId as string
     await pool.query("insert into public.wallet_accounts (client_id) values ($1) on conflict do nothing", [clientId])
@@ -316,8 +315,8 @@ describe("checkout discounts and payment safety", () => {
   })
 
   it("rejects an invalid booking coupon", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
+    const token = accessTokenFrom(login)
     const services = await request(app).get("/api/v1/services")
     const category = services.body.data.find((item: { variants: { id: string }[] }) => item.variants.length > 0)
     const preview = await request(app)
@@ -337,7 +336,7 @@ describe("checkout discounts and payment safety", () => {
   })
 
   it("sets an httpOnly session cookie on login", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
+    const login = await authPost("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
     expect(login.status).toBe(200)
     const cookies = login.headers["set-cookie"]
     expect(String(cookies)).toMatch(/dit\.access=/)
@@ -347,8 +346,8 @@ describe("checkout discounts and payment safety", () => {
   })
 
   it("rejects a duplicate booking for the same dog and time", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
+    const token = accessTokenFrom(login)
     const dogs = await request(app).get("/api/v1/dogs").set("Authorization", `Bearer ${token}`)
     const services = await request(app).get("/api/v1/services")
     const category = services.body.data.find((item: { variants: { id: string }[] }) => item.variants.length > 0)
@@ -372,8 +371,8 @@ describe("checkout discounts and payment safety", () => {
   })
 
   it("keeps saved-card setup pending without Stripe", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
+    const token = accessTokenFrom(login)
     const setup = await request(app).post("/api/v1/commerce/payment-methods/setup").set("Authorization", `Bearer ${token}`).send({})
     expect(setup.status).toBe(409)
     expect(setup.body.error.code).toBe("INTEGRATION_PENDING")
@@ -391,8 +390,8 @@ describe("request safety", () => {
   })
 
   it("rejects a booking inside the service notice window", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
+    const token = accessTokenFrom(login)
     const dogs = await request(app).get("/api/v1/dogs").set("Authorization", `Bearer ${token}`)
     const services = await request(app).get("/api/v1/services")
     const category = services.body.data.find((item: { minNoticeDays: number; variants: { id: string }[] }) => item.minNoticeDays > 0 && item.variants.length > 0)
@@ -420,8 +419,8 @@ describe("request safety", () => {
   })
 
   it("rejects playcare until the dog has passed intro", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
+    const token = accessTokenFrom(login)
     const dogs = await request(app).get("/api/v1/dogs").set("Authorization", `Bearer ${token}`)
     const services = await request(app).get("/api/v1/services")
     const category = services.body.data.find((item: { id: string }) => item.id === "playcare")
@@ -447,8 +446,8 @@ describe("request safety", () => {
   })
 
   it("cancels a requested booking outside the 24-hour window", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
+    const token = accessTokenFrom(login)
     const mine = await request(app).get("/api/v1/bookings/mine?view=requests").set("Authorization", `Bearer ${token}`)
     const booking = mine.body.data.items.find((item: { status: string; startAt: string }) => item.status === "requested" && new Date(item.startAt).getTime() - Date.now() > 24 * 60 * 60 * 1000)
     expect(booking).toBeTruthy()
@@ -457,8 +456,8 @@ describe("request safety", () => {
   })
 
   it("redeems a gift card once and credits the wallet", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
+    const token = accessTokenFrom(login)
     const code = `GC-${stamp}`
     await pool.query(
       `insert into public.gift_cards (code, amount_cents, balance_cents, purchaser_name, purchaser_email, recipient_name, recipient_email)
@@ -474,8 +473,8 @@ describe("request safety", () => {
   })
 
   it("rejects a non-image dog photo", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
+    const token = accessTokenFrom(login)
     const dogs = await request(app).get("/api/v1/dogs").set("Authorization", `Bearer ${token}`)
     const uploaded = await request(app)
       .post(`/api/v1/files/dogs/${dogs.body.data[0].id}/photo`)
@@ -493,8 +492,8 @@ describe("request safety", () => {
       [authUserId, email]
     )
     await pool.query("insert into public.staff_site_assignments (staff_id, site_id) values ($1,'paddington')", [staff.rows[0].id])
-    const login = await request(app).post("/api/v1/auth/login").send({ email, password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email, password })
+    const token = accessTokenFrom(login)
     const today = await request(app).get("/api/v1/staff/today?date=2027-01-12").set("Authorization", `Bearer ${token}`)
     expect(today.status).toBe(200)
     expect(Array.isArray(today.body.data.unpaid)).toBe(true)
@@ -509,8 +508,8 @@ describe("request safety", () => {
       "insert into public.staff_users (auth_user_id, name, email, role, active) values ($1,'Admin Capacity',$2,'admin',true)",
       [authUserId, email]
     )
-    const login = await request(app).post("/api/v1/auth/login").send({ email, password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email, password })
+    const token = accessTokenFrom(login)
     const sites = await request(app).get("/api/v1/sites")
     const paddington = sites.body.data.find((site: { id: string }) => site.id === "paddington")
     const original = paddington.dayCapacity as number
@@ -539,8 +538,8 @@ describe("request safety", () => {
   })
 
   it("rejects a past booking slot", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
+    const token = accessTokenFrom(login)
     const dogs = await request(app).get("/api/v1/dogs").set("Authorization", `Bearer ${token}`)
     const services = await request(app).get("/api/v1/services")
     const category = services.body.data.find((item: { variants: { id: string }[] }) => item.variants.length > 0)
@@ -567,8 +566,8 @@ describe("request safety", () => {
 
 describe("notifications and account recovery", () => {
   it("lists welcome notifications, marks them read, and stores preferences", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
+    const token = accessTokenFrom(login)
     const inbox = await request(app).get("/api/v1/notifications").set("Authorization", `Bearer ${token}`)
     expect(inbox.status).toBe(200)
     expect(inbox.body.data.total).toBeGreaterThan(0)
@@ -595,27 +594,27 @@ describe("notifications and account recovery", () => {
   })
 
   it("does not create a second welcome notification for the same registration", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email: clientA.email, password: clientA.password })
+    const token = accessTokenFrom(login)
     const inbox = await request(app).get("/api/v1/notifications").set("Authorization", `Bearer ${token}`)
     const welcomes = inbox.body.data.items.filter((item: { type: string }) => item.type === "account.welcome")
     expect(welcomes).toHaveLength(1)
   })
 
   it("deactivates, blocks login, and recovers a customer account", async () => {
-    const login = await request(app).post("/api/v1/auth/login").send({ email: clientB.email, password: clientB.password })
-    const token = login.body.data.accessToken as string
+    const login = await authPost("/api/v1/auth/login").send({ email: clientB.email, password: clientB.password })
+    const token = accessTokenFrom(login)
     const deactivated = await request(app).post("/api/v1/customers/me/deactivate").set("Authorization", `Bearer ${token}`)
     expect(deactivated.status).toBe(200)
-    const blocked = await request(app).post("/api/v1/auth/login").send({ email: clientB.email, password: clientB.password })
+    const blocked = await authPost("/api/v1/auth/login").send({ email: clientB.email, password: clientB.password })
     expect(blocked.status).toBe(403)
     expect(blocked.body.error.code).toBe("ACCOUNT_DISABLED")
-    const requested = await request(app).post("/api/v1/auth/recover/request").send({ email: clientB.email })
+    const requested = await authPost("/api/v1/auth/recover/request").send({ email: clientB.email })
     expect(requested.status).toBe(200)
     const code = await latestCode(clientB.email)
-    const recovered = await request(app).post("/api/v1/auth/recover").send({ email: clientB.email, code })
+    const recovered = await authPost("/api/v1/auth/recover").send({ email: clientB.email, code })
     expect(recovered.status).toBe(200)
-    const again = await request(app).post("/api/v1/auth/login").send({ email: clientB.email, password: clientB.password })
+    const again = await authPost("/api/v1/auth/login").send({ email: clientB.email, password: clientB.password })
     expect(again.status).toBe(200)
   })
 
@@ -628,9 +627,9 @@ describe("notifications and account recovery", () => {
       [authUserId, email]
     )
     await pool.query("insert into public.staff_site_assignments (staff_id, site_id) values ($1,'paddington')", [staff.rows[0].id])
-    const login = await request(app).post("/api/v1/auth/login").send({ email, password })
+    const login = await authPost("/api/v1/auth/login").send({ email, password })
     expect(login.status).toBe(200)
-    const inbox = await request(app).get("/api/v1/notifications").set("Authorization", `Bearer ${login.body.data.accessToken}`)
+    const inbox = await request(app).get("/api/v1/notifications").set("Authorization", `Bearer ${accessTokenFrom(login)}`)
     expect(inbox.status).toBe(200)
     expect(Array.isArray(inbox.body.data.items)).toBe(true)
   })

@@ -4,7 +4,7 @@ Provider adapters call official APIs only when credentials are present. Missing 
 
 | Provider | Current behaviour |
 | --- | --- |
-| Acuity | Availability, appointment create, cancel, reschedule and webhook verification call the Acuity API when `ACUITY_USER_ID` and `ACUITY_API_KEY` are set. Without credentials, availability returns no slots, staff confirm returns `INTEGRATION_PENDING`, and unsigned Acuity webhooks are rejected. |
+| Acuity | Availability, appointment create, cancel, reschedule and signed webhooks call the Acuity API when `ACUITY_USER_ID` and `ACUITY_API_KEY` are set. Webhooks require the official `X-Acuity-Signature` HMAC-SHA256 of the raw body, keyed with the API key. Without credentials, availability returns no slots, staff confirm returns `INTEGRATION_PENDING`, and webhook requests stay pending. |
 | Stripe | Checkout Sessions, Setup Sessions, saved-method charges, refunds and signed webhooks run when `STRIPE_SECRET_KEY` is set. Webhooks also require `STRIPE_WEBHOOK_SECRET`. Without keys, checkout, pay links, saved cards and staff card charges return `INTEGRATION_PENDING`. Staff can still record a back-office settlement. |
 | Mail | OTP, verification, reset, invite, booking, payment, refund, purchase and gift-card emails send through Resend or SMTP when configured. Delivery is marked accepted only after the provider accepts the message. Without mail, auth codes fail closed and other notifications stay `not_configured`. |
 | Xero | Health check and invoice post run when a tenant token and mapping exist. Failures are stored in `sync_exceptions`. |

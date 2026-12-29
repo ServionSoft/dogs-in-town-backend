@@ -4,13 +4,15 @@
 
 `client`, `front_desk`, `groomer`, `driver`, `manager`, `admin`.
 
-Capabilities are loaded from `public.role_capabilities`, with the in-code matrix as fallback. Authorisation is enforced in Express, not only in the UI.
+Capabilities are loaded from `public.role_capabilities`. Custom staff roles live in `public.platform_roles`. The in-code matrix is used only when a system role has no database rows. Authorisation is enforced in Express, not only in the UI. The portal reads capabilities from the session payload and does not fall back to a hardcoded matrix.
 
 ## Sign-in
 
 1. Password login uses Supabase Auth `grant_type=password` with the publishable key.
 2. The API then loads the matching `staff_users` or `clients` row.
-3. The API sets `HttpOnly` cookies `dit.access` and `dit.refresh`. The portal keeps `dit.session` for display and no longer stores access tokens in `localStorage`. Bearer tokens remain accepted for API tests.
+3. The API sets `HttpOnly` cookies `dit.access` and `dit.refresh`. Login responses return the session only. The portal keeps `dit.session` for display and does not store access tokens in `localStorage`. Bearer tokens remain accepted for API tests.
+4. Failed password attempts are stored in `login_attempts` and `account_lockouts`. Account lockout cannot be bypassed by changing IP. Errors stay generic.
+5. Cookie-authenticated mutations require a matching `dit.csrf` cookie, `X-CSRF-Token` header, and an allowed Origin or Referer. Bearer requests skip CSRF.
 
 Admin sessions receive every site id so `/staff/today` can load. Staff without a site assignment cannot open site-scoped boards.
 

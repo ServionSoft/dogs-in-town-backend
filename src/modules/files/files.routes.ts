@@ -7,6 +7,7 @@ import { query } from "../../database/pool.js"
 import { requireAuth } from "../../middleware/auth.js"
 import { forbidden, notFound, validation } from "../../shared/errors.js"
 import { ok } from "../../shared/http.js"
+import { recordAudit } from "../audit/audit.js"
 import { assertClientAccess, assertSiteAccess, effectiveClientId, hasCapability, requireSession } from "../auth/session.js"
 import { signedUrl, uploadObject } from "./storage.js"
 
@@ -100,7 +101,14 @@ filesRouter.delete("/dogs/:dogId/documents/:documentId", async (req, res, next) 
     const dog = await query("select client_id from public.dogs where id = $1", [req.params.dogId])
     if (!dog.rowCount) notFound("Dog")
     await assertClientAccess(requireSession(req), dog.rows[0].client_id)
+    const document = await query<{ file_id: string }>(
+      "select file_id from public.dog_documents where id = $1 and dog_id = $2 and deleted_at is null",
+      [req.params.documentId, req.params.dogId]
+    )
+    if (!document.rowCount) notFound("Document")
     await query("update public.dog_documents set deleted_at = now() where id = $1 and dog_id = $2", [req.params.documentId, req.params.dogId])
+    await query("update public.file_assets set deleted_at = now() where id = $1", [document.rows[0].file_id])
+    await recordAudit(requireSession(req), { action: "file.document_delete", entityType: "dog_document", entityId: String(req.params.documentId), summary: "Soft-deleted a dog document and its file metadata." })
     ok(res, { removed: true })
   } catch (error) {
     next(error)

@@ -93,3 +93,15 @@ export function accountUpdateTemplate(summary: string) {
 export function operationalTemplate(summary: string) {
   return template("Dogs in Town operational update", summary)
 }
+
+export function bookingReminderTemplate(reference: string, startAt: string) {
+  return template(`Reminder for booking ${reference}`, `This is a reminder for your Dogs in Town booking ${reference} at ${startAt}.`)
+}
+
+export function packageExpiryTemplate(code: string, expiresAt: string) {
+  return template("Your Dogs in Town package expires soon", `Your package ${code} expires on ${expiresAt}.`)
+}
+
+export function membershipReminderTemplate(code: string, status: string) {
+  return template("Your Dogs in Town membership update", `Your membership ${code} needs attention. Status: ${status}.`)
+}

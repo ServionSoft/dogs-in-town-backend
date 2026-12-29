@@ -8,7 +8,7 @@ import { requireAuth } from "../../middleware/auth.js"
 import { AppError, notFound, pending } from "../../shared/errors.js"
 import { ok } from "../../shared/http.js"
 import { parseInput } from "../../shared/validate.js"
-import { assertSiteAccess, requireCapability } from "../auth/session.js"
+import { assertClientAccess, assertSiteAccess, requireCapability, staffHasAllSites } from "../auth/session.js"
 import { toSummary } from "../bookings/bookings.service.js"
 import { chargeSavedMethod, ensureStripeCustomer, stripeConfigured } from "../integrations/stripe.js"
 import { startStripeCheckout } from "./checkout-session.js"
@@ -256,18 +256,21 @@ payRouter.post("/staff/bookings/:id/charge", requireAuth, async (req, res, next)
 
 payRouter.get("/staff/custom/clients", requireAuth, async (req, res, next) => {
   try {
-    await requireCapability(req, "payments.custom_charge")
+    const session = await requireCapability(req, "payments.custom_charge")
     const needle = String(req.query.query ?? "").trim().toLowerCase()
     if (needle.length < 2) {
       ok(res, [])
       return
     }
+    const sites = (await staffHasAllSites(session.role)) ? null : session.siteIds
     const rows = await query(
       `select id, first_name, last_name, email, phone, home_site_id from public.clients
-       where deleted_at is null and (
+       where deleted_at is null
+         and ($2::text[] is null or home_site_id = any($2))
+         and (
          lower(email) like $1 or lower(first_name) like $1 or lower(last_name) like $1
        ) order by first_name limit 20`,
-      [`%${needle}%`]
+      [`%${needle}%`, sites]
     )
     ok(res, rows.rows.map((row) => ({
       id: row.id,
@@ -283,9 +286,10 @@ payRouter.get("/staff/custom/clients", requireAuth, async (req, res, next) => {
 
 payRouter.get("/staff/custom/clients/:id", requireAuth, async (req, res, next) => {
   try {
-    await requireCapability(req, "payments.custom_charge")
+    const session = await requireCapability(req, "payments.custom_charge")
     const client = await query("select * from public.clients where id = $1 and deleted_at is null", [req.params.id])
     if (!client.rowCount) notFound("Client")
+    await assertClientAccess(session, client.rows[0].id)
     const cards = await savedCardsFor(String(req.params.id))
     ok(res, {
       id: client.rows[0].id,

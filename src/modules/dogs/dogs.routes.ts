@@ -7,6 +7,7 @@ import { forbidden, notFound, validation } from "../../shared/errors.js"
 import { ok } from "../../shared/http.js"
 import { todaySydney } from "../../shared/dates.js"
 import { parseInput } from "../../shared/validate.js"
+import { recordAudit } from "../audit/audit.js"
 import { assertClientAccess, assertSiteAccess, effectiveClientId, requireCapability, requireSession } from "../auth/session.js"
 import { mapDog } from "../people/mappers.js"
 
@@ -154,9 +155,13 @@ dogsRouter.get("/:id/staff", async (req, res, next) => {
 
 dogsRouter.post("/:id/intro-status", async (req, res, next) => {
   try {
-    await requireCapability(req, "clients.view")
+    const session = await requireCapability(req, "clients.view")
+    const dog = await query("select id, client_id from public.dogs where id = $1 and deleted_at is null", [req.params.id])
+    if (!dog.rowCount) notFound("Dog")
+    await assertClientAccess(session, dog.rows[0].client_id)
     const data = parseInput(z.object({ introStatus: z.enum(["not_booked", "booked", "passed", "not_suitable"]) }), req.body)
     await query("update public.dogs set intro_status = $2, updated_at = now() where id = $1", [req.params.id, data.introStatus])
+    await recordAudit(session, { action: "dog.intro_status", entityType: "dog", entityId: String(req.params.id), summary: `Updated intro status to ${data.introStatus}.` })
     ok(res, { id: req.params.id, introStatus: data.introStatus })
   } catch (error) {
     next(error)
@@ -165,12 +170,16 @@ dogsRouter.post("/:id/intro-status", async (req, res, next) => {
 
 dogsRouter.post("/:id/flags", async (req, res, next) => {
   try {
-    await requireCapability(req, "clients.view")
+    const session = await requireCapability(req, "clients.view")
+    const dog = await query("select id, client_id from public.dogs where id = $1 and deleted_at is null", [req.params.id])
+    if (!dog.rowCount) notFound("Dog")
+    await assertClientAccess(session, dog.rows[0].client_id)
     const data = parseInput(z.object({ type: z.enum(["behaviour", "medical"]), label: z.string().trim().min(1).max(80) }), req.body)
     await query(
       "insert into public.dog_flags (dog_id, type, label) values ($1,$2,$3) on conflict do nothing",
       [req.params.id, data.type, data.label]
     )
+    await recordAudit(session, { action: "dog.flag_add", entityType: "dog", entityId: String(req.params.id), summary: `Added ${data.type} flag.` })
     const flags = await query("select type, label from public.dog_flags where dog_id = $1", [req.params.id])
     ok(res, { flags: flags.rows })
   } catch (error) {
@@ -180,9 +189,13 @@ dogsRouter.post("/:id/flags", async (req, res, next) => {
 
 dogsRouter.delete("/:id/flags", async (req, res, next) => {
   try {
-    await requireCapability(req, "clients.view")
+    const session = await requireCapability(req, "clients.view")
+    const dog = await query("select id, client_id from public.dogs where id = $1 and deleted_at is null", [req.params.id])
+    if (!dog.rowCount) notFound("Dog")
+    await assertClientAccess(session, dog.rows[0].client_id)
     const data = parseInput(z.object({ type: z.enum(["behaviour", "medical"]), label: z.string().trim().min(1) }), req.body)
     await query("delete from public.dog_flags where dog_id = $1 and type = $2 and label = $3", [req.params.id, data.type, data.label])
+    await recordAudit(session, { action: "dog.flag_remove", entityType: "dog", entityId: String(req.params.id), summary: `Removed ${data.type} flag.` })
     const flags = await query("select type, label from public.dog_flags where dog_id = $1", [req.params.id])
     ok(res, { flags: flags.rows })
   } catch (error) {

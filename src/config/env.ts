@@ -64,6 +64,8 @@ export const env = {
   deputyApiBase: optional("DEPUTY_API_BASE"),
   deputyApiToken: optional("DEPUTY_API_TOKEN"),
   shopUrl: optional("SHOP_URL"),
+  databaseSslRejectUnauthorized: optional("DATABASE_SSL_REJECT_UNAUTHORIZED", "true") !== "false",
+  databaseSslCa: optional("DATABASE_SSL_CA"),
 }
 
 export const isProduction = env.nodeEnv === "production"
