@@ -5,12 +5,31 @@ import { env, isProduction } from "../../config/env.js"
 export const ACCESS_COOKIE = "dit.access"
 export const REFRESH_COOKIE = "dit.refresh"
 
+export function crossSiteCookieMode(origins = allowedOrigins()) {
+  return origins.some((origin) => {
+    try {
+      const url = new URL(origin)
+      return url.protocol === "https:" && url.hostname !== "localhost" && url.hostname !== "127.0.0.1"
+    } catch {
+      return false
+    }
+  })
+}
+
+export function cookieFlags() {
+  const crossSite = crossSiteCookieMode()
+  return {
+    secure: isProduction || crossSite,
+    sameSite: (crossSite ? "none" : "lax") as "none" | "lax",
+    partitioned: crossSite,
+    path: "/",
+  }
+}
+
 function cookieBase() {
   return {
     httpOnly: true,
-    secure: isProduction,
-    sameSite: "lax" as const,
-    path: "/",
+    ...cookieFlags(),
   }
 }
 

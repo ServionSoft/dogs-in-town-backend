@@ -1,8 +1,7 @@
 import { randomBytes } from "node:crypto"
 import type { Response } from "express"
 
-import { isProduction } from "../../config/env.js"
-import { readCookie } from "./cookies.js"
+import { cookieFlags, readCookie } from "./cookies.js"
 
 export const CSRF_COOKIE = "dit.csrf"
 export const CSRF_HEADER = "x-csrf-token"
@@ -14,9 +13,7 @@ export function issueCsrfToken() {
 export function setCsrfCookie(res: Response, token: string) {
   res.cookie(CSRF_COOKIE, token, {
     httpOnly: false,
-    secure: isProduction,
-    sameSite: "lax",
-    path: "/",
+    ...cookieFlags(),
     maxAge: 12 * 60 * 60 * 1000,
   })
 }

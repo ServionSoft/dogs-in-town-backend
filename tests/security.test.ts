@@ -57,6 +57,15 @@ describe("security acceptance without mutating business records", () => {
     expect(response.body.error.code).toBe("INVALID_WEBHOOK")
   })
 
+  it("sets a readable CSRF cookie for local same-site requests", async () => {
+    const csrf = await request(app).get("/api/v1/auth/csrf")
+    const cookies = csrf.headers["set-cookie"]
+    const header = Array.isArray(cookies) ? cookies.join(";") : String(cookies ?? "")
+    expect(csrf.status).toBe(200)
+    expect(header).toMatch(/dit\.csrf=/)
+    expect(header).toMatch(/SameSite=Lax/i)
+  })
+
   it("returns public settings without secrets", async () => {
     const response = await request(app).get("/api/v1/settings")
     expect(response.status).toBe(200)

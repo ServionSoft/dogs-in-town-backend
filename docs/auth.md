@@ -13,6 +13,7 @@ Capabilities are loaded from `public.role_capabilities`. Custom staff roles live
 3. The API sets `HttpOnly` cookies `dit.access` and `dit.refresh`. Login responses return the session only. The portal keeps `dit.session` for display and does not store access tokens in `localStorage`. Bearer tokens remain accepted for API tests.
 4. Failed password attempts are stored in `login_attempts` and `account_lockouts`. Account lockout cannot be bypassed by changing IP. Errors stay generic.
 5. Cookie-authenticated mutations require a matching `dit.csrf` cookie, `X-CSRF-Token` header, and an allowed Origin or Referer. Bearer requests skip CSRF.
+6. When `CORS_ORIGIN` is an HTTPS site other than localhost, session and CSRF cookies use `SameSite=None; Secure; Partitioned` so the Vercel portal can call the Render API. Localhost keeps `SameSite=Lax`.
 
 Admin sessions receive every site id so `/staff/today` can load. Staff without a site assignment cannot open site-scoped boards.
 
