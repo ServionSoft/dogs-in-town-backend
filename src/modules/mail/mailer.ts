@@ -21,9 +21,26 @@ export type MailResult = {
 }
 
 const captured: MailMessage[] = []
+const MAIL_TIMEOUT_MS = 12_000
 
 export function takeCapturedMail() {
   return captured.splice(0, captured.length)
+}
+
+async function withMailTimeout<T>(work: Promise<T>) {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    return await Promise.race([
+      work,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(new AppError(502, "EMAIL_FAILED", "The email could not be sent. Try again shortly."))
+        }, MAIL_TIMEOUT_MS)
+      }),
+    ])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
 }
 
 function smtpReady() {
@@ -71,18 +88,31 @@ export async function sendMail(message: MailMessage): Promise<MailResult> {
       port: env.smtpPort,
       secure: env.smtpPort === 465,
       auth: env.smtpUser ? { user: env.smtpUser, pass: env.smtpPassword } : undefined,
+      connectionTimeout: 8_000,
+      greetingTimeout: 8_000,
+      socketTimeout: 10_000,
     })
-    const result = await transporter.sendMail({
-      from: env.smtpFrom,
-      to: message.to,
-      subject: message.subject,
-      text: message.text,
-      html: message.html,
-    })
-    if (!result.messageId && result.accepted.length === 0) {
+    try {
+      const result = await withMailTimeout(
+        transporter.sendMail({
+          from: env.smtpFrom,
+          to: message.to,
+          subject: message.subject,
+          text: message.text,
+          html: message.html,
+        })
+      )
+      if (!result.messageId && result.accepted.length === 0) {
+        throw new AppError(502, "EMAIL_FAILED", "The email could not be sent. Try again shortly.")
+      }
+      return { accepted: true, transport: "smtp", providerReference: result.messageId ?? null }
+    } catch (error) {
+      if (error instanceof AppError) throw error
+      logger.error({ err: error instanceof Error ? error.message : "smtp failed" }, "SMTP send failed")
       throw new AppError(502, "EMAIL_FAILED", "The email could not be sent. Try again shortly.")
+    } finally {
+      transporter.close()
     }
-    return { accepted: true, transport: "smtp", providerReference: result.messageId ?? null }
   }
   if (!isProduction) {
     logger.info({ subject: message.subject }, "Email transport is not configured")

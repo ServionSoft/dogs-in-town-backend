@@ -29,7 +29,7 @@ Do not treat that as a reason to weaken RLS.
 
 ## Email codes
 
-Sign-in, claim, password-reset, email-verification and account-recovery codes are generated with `crypto.randomInt`, stored as bcrypt hashes, expire after 15 minutes and lock after 5 failed attempts. The API returns `devCode: null`. Delivery uses SMTP or Resend when configured. Logout, password changes and account deactivation revoke `app.` sessions.
+Sign-in, claim, password-reset, email-verification and account-recovery codes are generated with `crypto.randomInt`, stored as bcrypt hashes, expire after 15 minutes and lock after 5 failed attempts. The API returns `devCode: null`. Delivery uses SMTP or Resend when configured. SMTP connections time out instead of leaving password-reset requests hanging. Logout, password changes and account deactivation revoke `app.` sessions.
 
 Customer registration creates the account and session, then sends a welcome verification code. Login is allowed before verification. Booking and purchases require `email_verified_at`. Existing claimed clients were backfilled as verified. Deactivated customers cannot sign in until they complete `/recover`. An inactive session cookie does not block public recover, reset or login routes. Staff deactivation blocks authenticated requests even if a token is still unexpired.
 
